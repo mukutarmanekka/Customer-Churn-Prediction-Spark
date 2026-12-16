@@ -51,6 +51,7 @@ The run trains the same three Spark MLlib candidates with class weights, chooses
 Outputs:
 - `artifacts/temporal_validation_metrics.json`
 - `artifacts/benchmark_temporal.json` — candidate validation metrics, threshold-based precision/recall/F1 and run timings.
+- `artifacts/calibration_temporal.json` — selected probability mapping, candidate Brier scores and held-out reliability metrics.
 
 ## Important interpretation
 
@@ -59,5 +60,7 @@ The March cohort is deterministically divided by subscriber hash into separate 5
 This is a two-cohort out-of-time benchmark, not rolling-window cross-validation. It is more representative of future performance than randomly splitting the February cohort, but a longer sequence of labelled monthly cohorts would be needed for repeated rolling-origin backtesting.
 
 The temporal candidate benchmark includes model fit time and validation scoring time. These timings are run-specific and depend on the available Spark cluster resources. See [model_benchmarking.md](model_benchmarking.md) for interpretation and comparison guidance.
+
+The selected classifier's probabilities are calibrated using a deterministic split of the March validation partition. Identity, Platt and isotonic mappings are fitted on one half and compared by Brier score on the other half. The configured decision threshold is then selected on calibrated probabilities from that selection half. The final March test half remains untouched until final evaluation. See [probability_calibration.md](probability_calibration.md) for the method and report fields.
 
 The historical benchmark metrics already published in the README are retained as historical results. They must not be presented as results from this temporal evaluation. The new metrics are only valid after running this workflow against the official data files.

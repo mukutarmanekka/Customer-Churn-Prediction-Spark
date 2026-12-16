@@ -339,11 +339,14 @@ def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_wo
         raise RuntimeError("Training returned success, but no non-empty training drift reference was copied from HDFS.")
     metrics_path = ART / "metrics.json"
     benchmark_path = ART / "benchmark_standard.json"
+    calibration_path = ART / "calibration_standard.json"
     if not metrics_path.exists() or json.loads(metrics_path.read_text(encoding="utf-8")).get("dataset") != "KKBox WSDM 2018 Churn Prediction Challenge":
         raise RuntimeError("Training returned success, but a valid KKBox metrics.json was not produced.")
     if not benchmark_path.is_file() or not json.loads(benchmark_path.read_text(encoding="utf-8")).get("candidates"):
         raise RuntimeError("Training returned success, but a valid standard model benchmark report was not produced.")
-    append_training_log(log_path, "Verified predictions, saved model, metrics and benchmark report.")
+    if not calibration_path.is_file() or not json.loads(calibration_path.read_text(encoding="utf-8")).get("selected_method"):
+        raise RuntimeError("Training returned success, but a valid probability calibration report was not produced.")
+    append_training_log(log_path, "Verified predictions, saved model, metrics, benchmark and calibration reports.")
 
 def snapshot_successful_run(run_metadata, started_at):
     """Keep an immutable copy of the most recent verified successful result set."""
@@ -352,9 +355,10 @@ def snapshot_successful_run(run_metadata, started_at):
     source_model = ART / "model"
     source_reference = ART / "drift_reference"
     source_benchmark = ART / "benchmark_standard.json"
+    source_calibration = ART / "calibration_standard.json"
     if (not source_metrics.is_file() or not source_predictions.is_dir() or not source_model.is_dir()
-            or not source_reference.is_dir() or not source_benchmark.is_file()):
-        raise RuntimeError("Cannot preserve successful results: metrics, predictions, model, drift reference or benchmark report is missing.")
+            or not source_reference.is_dir() or not source_benchmark.is_file() or not source_calibration.is_file()):
+        raise RuntimeError("Cannot preserve successful results: metrics, predictions, model, drift reference, benchmark or calibration report is missing.")
 
     snapshot_tmp = ART / "last_successful.tmp"
     snapshot_dir = ART / "last_successful"
@@ -366,6 +370,7 @@ def snapshot_successful_run(run_metadata, started_at):
     shutil.copytree(source_model, snapshot_tmp / "model")
     shutil.copytree(source_reference, snapshot_tmp / "drift_reference")
     shutil.copy2(source_benchmark, snapshot_tmp / "benchmark_standard.json")
+    shutil.copy2(source_calibration, snapshot_tmp / "calibration_standard.json")
     metadata = {
         **run_metadata,
         "state": "COMPLETED",
@@ -678,6 +683,66 @@ with results_tab:
                                     "The expected cost uses the relative false-positive and false-negative weights "
                                     "configured for this run. It is a comparison score, not a monetary estimate."
                                 )
+
+                    calibration = metrics.get("probability_calibration")
+                    if calibration:
+                        st.subheader("Probability calibration")
+                        st.caption(
+                            f"Selected method: {calibration['selected_method']}. "
+                            "Calibrator fitting and method selection use separate halves of validation data; "
+                            "the following calibration scores are measured on the untouched test partition."
+                        )
+                        raw_calibration = calibration["test_uncalibrated"]
+                        calibrated_calibration = calibration["test_calibrated"]
+                        cal_a, cal_b, cal_c = st.columns(3)
+                        cal_a.metric(
+                            "Brier score",
+                            f"{calibrated_calibration['brier_score']:.4f}",
+                            delta=f"{calibrated_calibration['brier_score'] - raw_calibration['brier_score']:+.4f}",
+                            delta_color="inverse",
+                        )
+                        cal_b.metric(
+                            "Expected calibration error",
+                            f"{calibrated_calibration['expected_calibration_error']:.4f}",
+                            delta=f"{calibrated_calibration['expected_calibration_error'] - raw_calibration['expected_calibration_error']:+.4f}",
+                            delta_color="inverse",
+                        )
+                        cal_c.metric(
+                            "Brier improvement",
+                            f"{calibration['test_brier_improvement']:+.4f}",
+                        )
+                        reliability_rows = [
+                            {"Probability type": "Uncalibrated", **row}
+                            for row in raw_calibration["reliability_bins"]
+                        ] + [
+                            {"Probability type": "Calibrated", **row}
+                            for row in calibrated_calibration["reliability_bins"]
+                        ]
+                        if reliability_rows:
+                            reliability_frame = pd.DataFrame(reliability_rows)
+                            reliability_chart = px.line(
+                                reliability_frame,
+                                x="mean_predicted_probability",
+                                y="observed_churn_rate",
+                                color="Probability type",
+                                markers=True,
+                                title="Reliability diagram (test partition)",
+                            )
+                            reliability_chart.add_shape(
+                                type="line", x0=0, y0=0, x1=1, y1=1,
+                                line={"dash": "dash"},
+                            )
+                            st.plotly_chart(reliability_chart, use_container_width=True)
+                        st.caption(
+                            "Lower Brier score and expected calibration error are better. "
+                            "The dashed diagonal represents perfect calibration. "
+                            "Calibration can improve probability reliability without improving PR-AUC."
+                        )
+                        st.dataframe(
+                            pd.DataFrame(calibration["candidate_comparison"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
                     standard_benchmark_path = result_root / "benchmark_standard.json"
                     if standard_benchmark_path.is_file():
