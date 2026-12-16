@@ -159,7 +159,7 @@ This is a deterministic subscriber-level split within the February 2017 expiry c
 
 For an out-of-time evaluation, use the separate [temporal validation workflow](docs/temporal_validation.md). It trains on the February expiry cohort with features available through 2017-01-31, then evaluates on the March expiry cohort using features available through 2017-02-28. The March cohort is split by subscriber hash into separate validation and test samples so threshold selection does not touch the final test sample.
 
-The validation set is used to compare models and select the operating threshold. The held-out test set is used for final reporting after model and threshold selection.
+The validation set is used to compare models and select the operating threshold using the configured strategy. The held-out test set is used for final reporting after model and threshold selection; it is never used to tune the threshold.
 
 ## 7. Model development
 
@@ -169,7 +169,7 @@ Three class-weighted Spark MLlib models are trained and compared:
 2. **Random Forest** — bagged tree ensemble that captures nonlinear feature interactions.
 3. **Gradient-Boosted Trees** — sequential tree ensemble that focuses later trees on errors from earlier trees.
 
-Validation PR-AUC is the primary model-selection metric because churn is the minority class. ROC-AUC is also reported. The decision threshold is selected using validation F1 and then fixed for held-out test evaluation.
+Validation PR-AUC is the primary model-selection metric because churn is the minority class. ROC-AUC is also reported. The decision threshold is selected on validation data using configurable F1, minimum-precision, minimum-recall or weighted-error-cost strategies, then fixed for held-out test evaluation. See [docs/threshold_optimization.md](docs/threshold_optimization.md).
 
 ## 8. Reported benchmark results
 
@@ -236,6 +236,7 @@ The Results tab contains:
 - Churn-probability histogram.
 - Retention action workbench with risk-level and minimum-probability filters.
 - Downloadable filtered retention list.
+- Validation threshold optimization chart showing precision, recall and F1 across candidate thresholds.
 - Expandable evaluation details and limitations.
 
 A cancelled or failed training attempt does not erase the previous verified result. The tab reports the latest attempt's status and continues to display metrics and predictions from the most recent successful run. A new result snapshot is published only after the new model, metrics and predictions pass artifact checks.
@@ -288,11 +289,13 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | src/feature_engineering.py | Shared cutoff-aware feature builder for each labelled cohort |
 | src/temporal_validation.py | February-to-March out-of-time validation and MLflow tracking |
 | src/model_explainability.py | Model-native feature importance for Spark MLlib classifiers |
+| src/threshold_optimization.py | Validation-only threshold search with F1, precision/recall constraints and weighted error cost |
 | src/model_drift.py | Training-reference batch drift analysis (PSI, missingness and prediction shifts) |
 | src/experiment_tracking.py | Small MLflow adapter for logging model experiment runs |
 | tests/test_experiment_tracking.py | Unit tests for experiment parameter and metric logging |
 | docs/mlflow_experiment_tracking.md | MLflow setup, tracked metadata and UI usage |
 | docs/model_explainability.md | Feature importance methods, outputs and interpretation limits |
+| docs/threshold_optimization.md | Threshold strategies, relative error costs and configuration |
 | tests/test_model_drift.py | Unit tests for the model-data monitoring module |
 | docs/model_drift_monitoring.md | Drift monitoring usage and PSI interpretation guide |
 | src/monitoring_ui.py | Monitoring tab and live charts |
@@ -320,7 +323,7 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 
 ## 14. Further development
 
-Potential extensions include listening-activity feature aggregation, repeated rolling-origin backtesting across additional labelled cohorts, probability calibration, cost-sensitive threshold optimization, durable telemetry storage, automated worker service management and scheduled model retraining.
+Potential extensions include listening-activity feature aggregation, repeated rolling-origin backtesting across additional labelled cohorts, probability calibration, durable telemetry storage, automated worker service management and scheduled model retraining.
 
 ---
 

@@ -1,4 +1,3 @@
-from pathlib import Path
 import json
 import os
 import shutil
@@ -8,6 +7,7 @@ import shlex
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -145,7 +145,7 @@ def write_run_status(payload):
     temp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.replace(temp_path, status_path)
 
-def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_worker_host, log_path):
+def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_worker_host, log_path, threshold_config):
     check_stop_requested()
     append_training_log(log_path, "Starting HDFS NameNode/DataNode and Spark master.")
     start = run_command(["docker", "compose", "up", "-d", "--remove-orphans", "namenode",
@@ -263,7 +263,12 @@ def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_wo
                f"HDFS_OUTPUT_DIR=hdfs://{driver_host}:9000/kkbox/output "
                "SPARK_PYSPARK_PYTHON=python3.10 "
                "SPARK_PYSPARK_DRIVER_PYTHON=/usr/bin/python3 "
-               f"SPARK_DRIVER_HOST={driver_host} SPARK_CORES_MAX=32; "
+               f"SPARK_DRIVER_HOST={driver_host} SPARK_CORES_MAX=32 "
+               f"DECISION_THRESHOLD_STRATEGY={shlex.quote(threshold_config['strategy'])} "
+               f"MIN_PRECISION_TARGET={threshold_config['min_precision']:.6g} "
+               f"MIN_RECALL_TARGET={threshold_config['min_recall']:.6g} "
+               f"FALSE_POSITIVE_COST={threshold_config['false_positive_cost']:.6g} "
+               f"FALSE_NEGATIVE_COST={threshold_config['false_negative_cost']:.6g}; "
                "/opt/spark/bin/spark-submit --master spark://spark-master:7077 "
                "--deploy-mode client --driver-memory 512m --executor-memory 512m "
                f"--conf spark.driver.host={driver_host} --conf spark.driver.bindAddress=0.0.0.0 "
@@ -368,14 +373,15 @@ def snapshot_successful_run(run_metadata, started_at):
     os.replace(snapshot_tmp, snapshot_dir)
 
 
-def background_training(worker_mode, local_count, physical_worker_host, hybrid_docker_worker_host, started_at):
+def background_training(worker_mode, local_count, physical_worker_host, hybrid_docker_worker_host, started_at, threshold_config):
     log_path = ART / "training.log"
     run_metadata = {
         "worker_mode": worker_mode,
         "worker_hosts": [x.strip() for x in physical_worker_host.split(",") if x.strip()],
+        "threshold_config": threshold_config,
     }
     try:
-        train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_worker_host, log_path)
+        train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_worker_host, log_path, threshold_config)
         snapshot_successful_run(run_metadata, started_at)
         write_run_status({**run_metadata, "state": "COMPLETED", "started_at": started_at,
                           "completed_at": datetime.now(timezone.utc).isoformat()})
@@ -459,6 +465,42 @@ with st.sidebar:
     st.link_button("Open HDFS NameNode UI", "http://localhost:9870", use_container_width=True)
     st.divider()
     st.header("Model training")
+    st.subheader("Decision threshold strategy")
+    threshold_strategy = st.selectbox(
+        "Optimization strategy",
+        ["f1", "min_precision", "min_recall", "min_cost"],
+        format_func=lambda value: {
+            "f1": "Maximize F1",
+            "min_precision": "Meet minimum precision, then maximize recall",
+            "min_recall": "Meet minimum recall, then maximize precision",
+            "min_cost": "Minimize weighted error cost",
+        }[value],
+        disabled=training_running,
+        help="Threshold selection uses validation predictions only. The final test set is not used to tune the threshold."
+    )
+    min_precision_target = st.slider(
+        "Minimum precision", 0.10, 1.00, 0.65, 0.01,
+        disabled=training_running or threshold_strategy != "min_precision"
+    )
+    min_recall_target = st.slider(
+        "Minimum recall", 0.10, 1.00, 0.90, 0.01,
+        disabled=training_running or threshold_strategy != "min_recall"
+    )
+    false_positive_cost = st.number_input(
+        "False-positive cost (relative units)", min_value=0.0, value=1.0, step=0.5,
+        disabled=training_running or threshold_strategy != "min_cost"
+    )
+    false_negative_cost = st.number_input(
+        "False-negative cost (relative units)", min_value=0.0, value=1.0, step=0.5,
+        disabled=training_running or threshold_strategy != "min_cost"
+    )
+    threshold_config = {
+        "strategy": threshold_strategy,
+        "min_precision": min_precision_target,
+        "min_recall": min_recall_target,
+        "false_positive_cost": false_positive_cost,
+        "false_negative_cost": false_negative_cost,
+    }
     physical_host_set = {
         host.strip().lower() for host in physical_worker_host.split(",") if host.strip()
     }
@@ -507,11 +549,12 @@ with st.sidebar:
             write_run_status({"state": "RUNNING", "started_at": started_at,
                               "worker_mode": worker_mode,
                               "worker_hosts": selected_physical_hosts,
+                              "threshold_config": threshold_config,
                               "message": f"Preparing cluster for {worker_mode}."})
             worker_thread = threading.Thread(
                 target=background_training,
                 args=(worker_mode, int(local_workers), physical_worker_host.strip(),
-                      "", started_at),
+                      "", started_at, threshold_config),
                 name="kkbox-spark-training", daemon=True
             )
             worker_thread.start()
@@ -600,7 +643,36 @@ with results_tab:
                                               index=["Actually retained", "Actually churned"],
                                               columns=["Predicted retained", "Predicted churned"])
                         st.dataframe(matrix, use_container_width=True)
-                        st.caption(f"Decision threshold selected on validation data: {metrics['validation_threshold']:.2f}")
+                        strategy_label = metrics.get("validation_threshold_strategy", "f1")
+                        st.caption(
+                            f"Decision threshold selected on validation data: {metrics['validation_threshold']:.2f} "
+                            f"| Strategy: {strategy_label}"
+                        )
+                        threshold_curve = metrics.get("threshold_curve", [])
+                        if threshold_curve:
+                            with st.expander("Threshold optimization analysis", expanded=True):
+                                curve = pd.DataFrame(threshold_curve)
+                                chart_data = curve.melt(
+                                    id_vars=["threshold"],
+                                    value_vars=["precision", "recall", "f1"],
+                                    var_name="Metric", value_name="Score"
+                                )
+                                st.plotly_chart(px.line(
+                                    chart_data, x="threshold", y="Score", color="Metric",
+                                    markers=True, title="Validation precision, recall and F1 by threshold"
+                                ), use_container_width=True)
+                                threshold_metrics = metrics.get("validation_threshold_metrics", {})
+                                st.write({
+                                    "Selected threshold": metrics["validation_threshold"],
+                                    "Validation precision": threshold_metrics.get("precision"),
+                                    "Validation recall": threshold_metrics.get("recall"),
+                                    "Validation F1": threshold_metrics.get("f1"),
+                                    "Expected cost per subscriber": threshold_metrics.get("expected_cost_per_subscriber"),
+                                })
+                                st.caption(
+                                    "The expected cost uses the relative false-positive and false-negative weights "
+                                    "configured for this run. It is a comparison score, not a monetary estimate."
+                                )
 
                     importance_rows = metrics.get("feature_importance", [])
                     if importance_rows:
