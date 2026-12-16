@@ -7,6 +7,7 @@ from pyspark.ml.feature import VectorAssembler, StandardScaler
 from pyspark.ml.classification import LogisticRegression, RandomForestClassifier, GBTClassifier
 from pyspark.ml.functions import vector_to_array
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
+from src.feature_contract import FEATURES
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(os.getenv("OUTPUT_DIR", str(ROOT / "artifacts")))
@@ -121,11 +122,7 @@ def main():
     weights = {0: total / (2 * class_counts[0]), 1: total / (2 * class_counts[1])}
     train = train.withColumn("class_weight", F.when(F.col("label") == 1, F.lit(weights[1])).otherwise(F.lit(weights[0])))
 
-    features = ["transaction_count", "lifetime_amount_paid", "avg_amount_paid", "avg_plan_price",
-                "avg_plan_days", "auto_renew_rate", "cancel_rate", "days_since_last_transaction",
-                "transactions_last_30d", "transactions_last_90d", "transactions_last_180d",
-                "amount_last_90d", "last_payment_method", "last_auto_renew", "last_cancel",
-                "city", "bd", "registered_via", "gender_code", "registration_days"]
+    features = FEATURES
     assembler = VectorAssembler(inputCols=features, outputCol="raw_features", handleInvalid="keep")
     scaler = StandardScaler(inputCol="raw_features", outputCol="features", withMean=False, withStd=True)
     candidates = [
@@ -201,6 +198,14 @@ def main():
                        "transaction_count", "days_since_last_transaction", "auto_renew_rate",
                        "cancel_rate", "city", "registered_via", "label").coalesce(1).write.mode("overwrite").option("header", True).csv(hdfs_predictions)
     model.write().overwrite().save(hdfs_model)
+    # Keep a bounded, deterministic feature sample for future batch drift comparisons.
+    # The reference is derived only from the training split, never validation/test rows.
+    reference_size = min(int(os.getenv("DRIFT_REFERENCE_ROWS", "50000")), counts.get("train", 0))
+    reference = (train.select(*features)
+                 .orderBy(F.xxhash64(*features))
+                 .limit(reference_size))
+    reference.coalesce(1).write.mode("overwrite").option("header", True).csv(
+        hdfs_root + "/drift_reference")
     (OUT / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     print(json.dumps(metrics, indent=2))
     spark.stop()

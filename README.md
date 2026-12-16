@@ -278,6 +278,10 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | app.py | Streamlit application, training lifecycle and Results/Monitoring tabs |
 | src/train_churn_model.py | PySpark feature engineering, model training, evaluation and prediction |
 | src/monitoring.py | Spark, HDFS, Docker, master and worker telemetry collection |
+| src/feature_contract.py | Shared model feature definitions used by training and drift monitoring |
+| src/model_drift.py | Training-reference batch drift analysis (PSI, missingness and prediction shifts) |
+| tests/test_model_drift.py | Unit tests for the model-data monitoring module |
+| docs/model_drift_monitoring.md | Drift monitoring usage and PSI interpretation guide |
 | src/monitoring_ui.py | Monitoring tab and live charts |
 | src/node_monitor_agent.py | Standalone worker host metrics endpoint |
 | docker/Dockerfile.spark | Project Spark runtime image |
