@@ -304,7 +304,7 @@ def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_wo
     check_stop_requested()
     append_training_log(log_path, "Spark training process exited successfully. Copying HDFS outputs.")
 
-    for name in ("predictions", "model"):
+    for name in ("predictions", "model", "drift_reference"):
         check_stop_requested()
         destination = ART / name
         if destination.exists():
@@ -322,6 +322,9 @@ def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_wo
         raise RuntimeError("Training returned success, but no non-empty prediction CSV was copied from HDFS.")
     if not (ART / "model").is_dir() or not any((ART / "model").iterdir()):
         raise RuntimeError("Training returned success, but the saved model was not copied from HDFS.")
+    reference_parts = list((ART / "drift_reference").glob("part-*.csv"))
+    if not reference_parts or not any(path.stat().st_size > 0 for path in reference_parts):
+        raise RuntimeError("Training returned success, but no non-empty training drift reference was copied from HDFS.")
     metrics_path = ART / "metrics.json"
     if not metrics_path.exists() or json.loads(metrics_path.read_text(encoding="utf-8")).get("dataset") != "KKBox WSDM 2018 Churn Prediction Challenge":
         raise RuntimeError("Training returned success, but a valid KKBox metrics.json was not produced.")
@@ -332,8 +335,10 @@ def snapshot_successful_run(run_metadata, started_at):
     source_metrics = ART / "metrics.json"
     source_predictions = ART / "predictions"
     source_model = ART / "model"
-    if not source_metrics.is_file() or not source_predictions.is_dir() or not source_model.is_dir():
-        raise RuntimeError("Cannot preserve successful results: metrics, predictions or model artifacts are missing.")
+    source_reference = ART / "drift_reference"
+    if (not source_metrics.is_file() or not source_predictions.is_dir() or not source_model.is_dir()
+            or not source_reference.is_dir()):
+        raise RuntimeError("Cannot preserve successful results: metrics, predictions, model or drift reference artifacts are missing.")
 
     snapshot_tmp = ART / "last_successful.tmp"
     snapshot_dir = ART / "last_successful"
@@ -343,6 +348,7 @@ def snapshot_successful_run(run_metadata, started_at):
     shutil.copy2(source_metrics, snapshot_tmp / "metrics.json")
     shutil.copytree(source_predictions, snapshot_tmp / "predictions")
     shutil.copytree(source_model, snapshot_tmp / "model")
+    shutil.copytree(source_reference, snapshot_tmp / "drift_reference")
     metadata = {
         **run_metadata,
         "state": "COMPLETED",
@@ -597,6 +603,75 @@ with results_tab:
                     st.dataframe(filtered.head(500), use_container_width=True, hide_index=True)
                     st.download_button("Download filtered retention list", filtered.to_csv(index=False),
                                        "kkbox_churn_retention_list.csv", "text/csv")
+                    st.subheader("Model data drift")
+                    drift_reference = result_root / "drift_reference"
+                    drift_path = result_root / "drift_report.json"
+                    if drift_path.exists():
+                        try:
+                            drift_report = json.loads(drift_path.read_text(encoding="utf-8"))
+                            drift_rows = [{
+                                "Feature": name,
+                                "PSI": values["psi"],
+                                "Reference missing %": values["reference_missing_rate"] * 100,
+                                "Batch missing %": values["current_missing_rate"] * 100,
+                                "Mean shift": values["distribution"]["mean_shift"],
+                            } for name, values in drift_report["features"].items()]
+                            drift_frame = pd.DataFrame(drift_rows).sort_values("PSI", ascending=False)
+                            st.caption(
+                                f"Latest batch comparison: {drift_report['current_rows']:,} rows vs "
+                                f"{drift_report['reference_rows']:,} training reference rows | "
+                                f"Generated {drift_report['generated_at']}"
+                            )
+                            st.dataframe(drift_frame, use_container_width=True, hide_index=True)
+                            pred_change = drift_report["prediction_distribution"]
+                            if pred_change.get("available") and pred_change.get("predicted_churn_rate"):
+                                st.metric(
+                                    "Predicted churn rate change",
+                                    f"{pred_change['predicted_churn_rate']['current']:.1%}",
+                                    f"{pred_change['predicted_churn_rate']['absolute_change']:+.1%}"
+                                )
+                        except (OSError, ValueError, KeyError, TypeError):
+                            st.warning("The saved drift report could not be read. Generate a new report from a current prediction batch.")
+                    if drift_reference.is_dir():
+                        with st.expander("Compare a new prediction batch against the training reference"):
+                            batch_upload = st.file_uploader(
+                                "Upload a CSV containing all 20 model features",
+                                type=["csv"],
+                                key="drift_batch_upload"
+                            )
+                            if batch_upload is not None and st.button("Run drift analysis", key="run_drift_analysis"):
+                                try:
+                                    from src.model_drift import compare_batches
+                                    reference_files = sorted(drift_reference.glob("part-*.csv"))
+                                    if not reference_files:
+                                        raise ValueError("The preserved training reference has no Spark CSV part files.")
+                                    reference_frame = pd.concat(
+                                        [pd.read_csv(file) for file in reference_files], ignore_index=True
+                                    )
+                                    batch_frame = pd.read_csv(batch_upload)
+                                    new_report = compare_batches(reference_frame, batch_frame)
+                                    drift_path.write_text(json.dumps(new_report, indent=2), encoding="utf-8")
+                                    st.success("Drift analysis completed and saved with this successful run.")
+                                    st.dataframe(pd.DataFrame([{
+                                        "Feature": name,
+                                        "PSI": values["psi"],
+                                        "Reference missing %": values["reference_missing_rate"] * 100,
+                                        "Batch missing %": values["current_missing_rate"] * 100,
+                                        "Mean shift": values["distribution"]["mean_shift"],
+                                    } for name, values in new_report["features"].items()]).sort_values("PSI", ascending=False),
+                                        use_container_width=True, hide_index=True)
+                                    prediction = new_report["prediction_distribution"]
+                                    if prediction.get("available"):
+                                        st.json(prediction)
+                                except (OSError, ValueError, KeyError, TypeError) as exc:
+                                    st.error(f"Could not analyze this batch: {exc}")
+                            st.caption(
+                                "Batch columns must include the 20 features in src/feature_contract.py. "
+                                "Add churn_probability and predicted_churn to also compare prediction distributions."
+                            )
+                    else:
+                        st.info("The training drift reference will be available after the next successful model training run.")
+
                     with st.expander("Evaluation, feature engineering and limitations"):
                         st.json(metrics)
                         st.markdown("""
