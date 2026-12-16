@@ -47,6 +47,20 @@ services:
     volumes: [".:/opt/project"]
     networks: [data-net]
     mem_limit: 1g
+  model-api:
+    image: ecommerce-churn-spark:4.1.4
+    profiles: ["serving"]
+    command: ["python3", "-m", "uvicorn", "src.serving_api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      MODEL_ARTIFACT_DIR: /opt/project/artifacts/last_successful
+      SERVING_API_KEY: "${SERVING_API_KEY:-}"
+      SERVING_SPARK_MASTER: local[2]
+      SERVING_SPARK_DRIVER_MEMORY: 1g
+      PYSPARK_PYTHON: python3
+    ports: ["8000:8000"]
+    volumes: [".:/opt/project"]
+    networks: [data-net]
+    mem_limit: 2g
 volumes:
   hdfs_namenode:
   hdfs_datanode:

@@ -1,0 +1,25 @@
+{
+  "subscriber_id": "optional-subscriber-reference",
+  "features": {
+    "transaction_count": 12,
+    "lifetime_amount_paid": 1200,
+    "avg_amount_paid": 100,
+    "avg_plan_price": 99,
+    "avg_plan_days": 30,
+    "auto_renew_rate": 0.8,
+    "cancel_rate": 0.1,
+    "days_since_last_transaction": 5,
+    "transactions_last_30d": 2,
+    "transactions_last_90d": 5,
+    "transactions_last_180d": 9,
+    "amount_last_90d": 300,
+    "last_payment_method": 1,
+    "last_auto_renew": 1,
+    "last_cancel": 0,
+    "city": 1,
+    "bd": 25,
+    "registered_via": 7,
+    "gender_code": 1,
+    "registration_days": 900
+  }
+}

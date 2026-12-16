@@ -22,13 +22,13 @@
 
 **Domain:** Distributed data engineering, machine learning and retention analytics  
 **Dataset:** KKBox WSDM 2018 Churn Prediction Challenge  
-**Core stack:** Apache Spark 4.1.4, PySpark, Spark MLlib, Hadoop HDFS, Docker Compose, Streamlit, Pandas and Plotly
+**Core stack:** Apache Spark 4.1.4, PySpark, Spark MLlib, Hadoop HDFS, Docker Compose, Streamlit, FastAPI, Pandas and Plotly
 
 ## 1. Executive summary
 
 This project implements a distributed subscription-churn prediction pipeline for the KKBox music-streaming subscription dataset. It ingests subscriber labels, subscription transaction history and member attributes into HDFS, builds subscriber-level features with PySpark, trains and compares three Spark MLlib classifiers, selects a model and decision threshold using validation data, evaluates the selected model on a held-out test set, and exposes predictions through an interactive Streamlit retention workbench.
 
-The project also includes operational controls and infrastructure observability. Training runs in a background thread, can be stopped from the dashboard, and reports RUNNING, COMPLETED, FAILED or CANCELLED lifecycle states. The Results tab preserves the latest verified successful result even if a later attempt is stopped or fails. The separate Monitoring tab displays live Spark, HDFS, Docker, master-host and worker-host telemetry.
+The project also includes operational controls and infrastructure observability. Training runs in a background thread, can be stopped from the dashboard, and reports RUNNING, COMPLETED, FAILED or CANCELLED lifecycle states. The Results tab preserves the latest verified successful result even if a later attempt is stopped or fails. The separate Monitoring tab displays live Spark, HDFS, Docker, master-host and worker-host telemetry. An optional FastAPI service exposes authenticated single and batch predictions from the saved, calibrated Spark MLlib model.
 
 ## 2. Problem statement and objectives
 
@@ -42,6 +42,7 @@ Objectives:
 - Select the decision threshold without tuning on the final test set.
 - Produce subscriber-level churn probabilities and risk bands.
 - Provide a dashboard for model evaluation, retention-list filtering and cluster monitoring.
+- Serve calibrated single-subscriber and batch predictions through an optional API with feature-contract validation and API-key protection.
 - Support physical workers, local Docker-only development and a hybrid topology combining Docker workers on the physical Windows master with workers on separate physical PCs.
 - Preserve verified successful results when an individual training attempt is cancelled or fails.
 
@@ -311,10 +312,16 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | tests/test_probability_calibration.py | Unit tests for calibration mappings, Brier score and reliability bins |
 | docs/model_drift_monitoring.md | Drift monitoring usage and PSI interpretation guide |
 | docs/durable_monitoring_storage.md | SQLite monitoring history schema, retention and query API |
+| docs/model_serving_api.md | Authenticated model serving API setup, request contract and security |
 | src/monitoring_ui.py | Monitoring tab and live charts |
 | src/node_monitor_agent.py | Standalone worker host metrics endpoint |
 | docker/Dockerfile.spark | Project Spark runtime image |
-| docker-compose.yml | HDFS and Spark master services plus optional local Docker worker |
+| src/model_serving.py | Spark MLlib model loading, feature validation and calibrated inference |
+| src/serving_api.py | FastAPI health, readiness, metadata, single and batch prediction endpoints |
+| tests/test_model_serving.py | Model-serving contract, calibration, API-key and endpoint tests |
+| scripts/smoke_test_model_serving.py | End-to-end Spark model save/load and inference smoke test |
+| docs/prediction_request.example.json | Example single-subscriber prediction payload |
+| docker-compose.yml | HDFS, Spark services, optional local worker and optional model-serving API |
 | scripts/run_cluster.ps1 | Windows master cluster bootstrap |
 | setup_linux_master | Short Linux master setup entry point |
 | setup_linux_master.sh | Linux master bootstrap and dashboard launcher |
