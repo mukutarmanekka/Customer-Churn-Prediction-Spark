@@ -8,6 +8,7 @@ from pyspark.ml.classification import LogisticRegression, RandomForestClassifier
 from pyspark.ml.functions import vector_to_array
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from src.feature_contract import FEATURES
+from src.experiment_tracking import log_run
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(os.getenv("OUTPUT_DIR", str(ROOT / "artifacts")))
@@ -49,6 +50,19 @@ def main():
              .config("spark.sql.adaptive.enabled", "true")
              .getOrCreate())
     spark.sparkContext.setLogLevel("WARN")
+
+    import mlflow
+    tracking_uri = os.getenv("MLFLOW_TRACKING_URI", f"file:{OUT / 'mlruns'}")
+    experiment_name = os.getenv("MLFLOW_EXPERIMENT_NAME", "KKBox-Customer-Churn")
+    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_experiment(experiment_name)
+    experiment_tags = {
+        "dataset": "KKBox WSDM 2018 Churn Prediction Challenge",
+        "feature_cutoff": CUTOFF,
+        "split_strategy": "deterministic_subscriber_hash_70_15_15",
+        "feature_count": len(FEATURES),
+        "git_commit": os.getenv("GIT_COMMIT", "unknown"),
+    }
 
     labels = (spark.read.option("header", True).option("inferSchema", True).csv(LABELS)
               .select("msno", F.col("is_churn").cast("double").alias("label"))
@@ -136,11 +150,32 @@ def main():
     pr = BinaryClassificationEvaluator(labelCol="label", metricName="areaUnderPR")
     roc = BinaryClassificationEvaluator(labelCol="label", metricName="areaUnderROC")
     results, fitted = [], {}
+    candidate_run_ids = {}
     for name, estimator in candidates:
         model = Pipeline(stages=[assembler, scaler, estimator]).fit(train)
         validation = model.transform(val)
-        results.append({"model": name, "validation_pr_auc": pr.evaluate(validation),
-                        "validation_roc_auc": roc.evaluate(validation)})
+        validation_metrics = {
+            "validation_pr_auc": pr.evaluate(validation),
+            "validation_roc_auc": roc.evaluate(validation),
+        }
+        estimator_params = {
+            f"estimator_{param.name}": value
+            for param, value in estimator.extractParamMap().items()
+        }
+        candidate_run_ids[name] = log_run(
+            mlflow,
+            run_name=name,
+            params={
+                **estimator_params,
+                "feature_count": len(features),
+                "training_rows": counts.get("train", 0),
+                "validation_rows": counts.get("validation", 0),
+                "feature_cutoff": CUTOFF,
+            },
+            metrics=validation_metrics,
+            tags={**experiment_tags, "run_type": "candidate", "model": name},
+        )
+        results.append({"model": name, **validation_metrics})
         fitted[name] = model
 
     winner = max(results, key=lambda x: x["validation_pr_auc"])["model"]
@@ -191,6 +226,43 @@ def main():
         "features": features, "created_at": datetime.now(timezone.utc).isoformat()
     }
     OUT.mkdir(parents=True, exist_ok=True)
+    metrics_path = OUT / "metrics.json"
+    final_metrics = {
+        "validation_threshold": threshold,
+        "validation_f1": best["f1"],
+        "test_pr_auc": metrics["test_pr_auc"],
+        "test_roc_auc": metrics["test_roc_auc"],
+        "test_precision": precision,
+        "test_recall": recall,
+        "test_f1": metrics["test_f1"],
+        "test_accuracy": metrics["test_accuracy"],
+    }
+    with mlflow.start_run(run_name=f"selected-{winner}") as final_run:
+        mlflow.log_params({
+            "selected_model": winner,
+            "decision_threshold": threshold,
+            "feature_count": len(features),
+            "training_rows": counts.get("train", 0),
+            "validation_rows": counts.get("validation", 0),
+            "test_rows": n,
+            "feature_cutoff": CUTOFF,
+        })
+        mlflow.log_metrics(final_metrics)
+        mlflow.set_tags({
+            **experiment_tags,
+            "run_type": "selected_model_evaluation",
+            "selected_model": winner,
+            "candidate_run_ids": json.dumps(candidate_run_ids, sort_keys=True),
+        })
+        metrics["experiment_tracking"] = {
+            "experiment_name": experiment_name,
+            "tracking_uri": tracking_uri,
+            "candidate_run_ids": candidate_run_ids,
+            "selected_run_id": final_run.info.run_id,
+        }
+        metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        mlflow.log_artifact(str(metrics_path))
+        mlflow.log_artifact(str(ROOT / "src" / "feature_contract.py"))
     hdfs_root = HDFS_OUTPUT_DIR.rstrip("/")
     hdfs_predictions = hdfs_root + "/predictions"
     hdfs_model = hdfs_root + "/model"
