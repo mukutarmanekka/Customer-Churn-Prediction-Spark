@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import socket
 import shlex
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ import plotly.express as px
 import streamlit as st
 from src.monitoring_ui import render_live_monitoring
 from src.monitoring import MASTER_UI_URL, fetch_json
+from src.monitoring_store import latest_model_run_id, list_drift_features, list_drift_reports, list_model_runs, record_drift_report, record_model_run
 
 ROOT = Path(__file__).resolve().parent
 ART = ROOT / "artifacts"
@@ -381,6 +383,12 @@ def snapshot_successful_run(run_metadata, started_at):
     if snapshot_dir.exists():
         shutil.rmtree(snapshot_dir)
     os.replace(snapshot_tmp, snapshot_dir)
+    try:
+        saved_metrics = json.loads((snapshot_dir / "metrics.json").read_text(encoding="utf-8"))
+        record_model_run(saved_metrics, metadata, protocol="within_cohort")
+        append_training_log(ART / "training.log", "Model evaluation snapshot appended to durable monitoring history.")
+    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        append_training_log(ART / "training.log", f"WARNING: durable model history could not be updated: {exc}")
 
 
 def background_training(worker_mode, local_count, physical_worker_host, hybrid_docker_worker_host, started_at, threshold_config):
@@ -891,7 +899,14 @@ with results_tab:
                                     batch_frame = pd.read_csv(batch_upload)
                                     new_report = compare_batches(reference_frame, batch_frame)
                                     drift_path.write_text(json.dumps(new_report, indent=2), encoding="utf-8")
-                                    st.success("Drift analysis completed and saved with this successful run.")
+                                    try:
+                                        record_drift_report(
+                                            new_report, model_run_id=latest_model_run_id(),
+                                            batch_label=batch_upload.name,
+                                        )
+                                        st.success("Drift analysis completed and added to durable monitoring history.")
+                                    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+                                        st.warning(f"Drift report was saved locally, but history storage failed: {exc}")
                                     st.dataframe(pd.DataFrame([{
                                         "Feature": name,
                                         "PSI": values["psi"],
@@ -911,6 +926,44 @@ with results_tab:
                             )
                     else:
                         st.info("The training drift reference will be available after the next successful model training run.")
+
+                    st.subheader("Historical monitoring")
+                    try:
+                        model_history = pd.DataFrame(list_model_runs(limit=50))
+                        drift_history = pd.DataFrame(list_drift_reports(limit=50))
+                        if not model_history.empty:
+                            st.caption("Successful model evaluations retained across dashboard sessions and restarts.")
+                            model_columns = ["recorded_at", "protocol", "selected_model", "test_pr_auc", "test_roc_auc", "test_precision", "test_recall", "test_f1", "test_brier_score", "test_expected_calibration_error", "selected_threshold"]
+                            st.dataframe(model_history[model_columns], use_container_width=True, hide_index=True)
+                            chart_columns = [name for name in ("test_pr_auc", "test_recall", "test_f1") if model_history[name].notna().any()]
+                            if chart_columns:
+                                st.plotly_chart(px.line(model_history.sort_values("recorded_at"), x="recorded_at", y=chart_columns, markers=True, title="Model quality across successful runs"), use_container_width=True)
+                        else:
+                            st.info("No model evaluation history yet. It will be recorded after the next successful training run.")
+                        if not drift_history.empty:
+                            st.caption("Each row represents a separately uploaded prediction batch; feature-level details remain queryable in SQLite.")
+                            drift_columns = ["recorded_at", "batch_label", "current_rows", "feature_count", "max_psi", "mean_psi", "predicted_churn_rate"]
+                            st.dataframe(drift_history[drift_columns], use_container_width=True, hide_index=True)
+                            st.plotly_chart(px.line(drift_history.sort_values("recorded_at"), x="recorded_at", y="max_psi", markers=True, title="Maximum feature PSI by batch"), use_container_width=True)
+                            report_options = {
+                                f"{row['recorded_at']} | {row['batch_label'] or 'uploaded batch'}": row["id"]
+                                for _, row in drift_history.iterrows()
+                            }
+                            selected_report_label = st.selectbox("Inspect feature drift for a stored batch", list(report_options))
+                            feature_history = pd.DataFrame(list_drift_features(report_options[selected_report_label]))
+                            if not feature_history.empty:
+                                feature_history = feature_history.rename(columns={
+                                    "feature_name": "Feature", "psi": "PSI",
+                                    "reference_missing_rate": "Reference missing %",
+                                    "current_missing_rate": "Batch missing %", "mean_shift": "Mean shift",
+                                })
+                                feature_history["Reference missing %"] *= 100
+                                feature_history["Batch missing %"] *= 100
+                                st.dataframe(feature_history[["Feature", "PSI", "Reference missing %", "Batch missing %", "Mean shift"]], use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No drift history yet. Upload a prediction batch and run drift analysis to begin tracking it.")
+                    except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+                        st.warning(f"Historical monitoring could not be loaded: {exc}")
 
                     with st.expander("Evaluation, feature engineering and limitations"):
                         st.json(metrics)

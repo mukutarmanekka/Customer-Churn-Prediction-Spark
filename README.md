@@ -257,6 +257,8 @@ The Monitoring tab refreshes its monitoring fragment every five seconds; it does
 
 Spark worker core and memory values are Spark allocations, not physical host CPU or RAM usage. Host-level worker metrics are read separately from the agent endpoint.
 
+The Results tab also retains successful model evaluation snapshots and uploaded-batch drift reports in `artifacts/monitoring_history.sqlite3`. This SQLite history survives dashboard reruns and restarts; it includes model quality/calibration metrics, batch-level PSI summaries and queryable per-feature drift rows. See [durable monitoring storage](docs/durable_monitoring_storage.md) for the schema and API. Live infrastructure polling remains session-scoped.
+
 ## 10. Training lifecycle and result integrity
 
 A training attempt moves through one of these states:
@@ -295,6 +297,7 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | src/probability_calibration.py | Platt/isotonic probability calibration, Brier score and reliability metrics |
 | src/threshold_optimization.py | Validation-only threshold search with F1, precision/recall constraints and weighted error cost |
 | src/model_drift.py | Training-reference batch drift analysis (PSI, missingness and prediction shifts) |
+| src/monitoring_store.py | Append-only SQLite history for model evaluations and batch drift reports |
 | src/experiment_tracking.py | Small MLflow adapter for logging model experiment runs |
 | tests/test_experiment_tracking.py | Unit tests for experiment parameter and metric logging |
 | docs/mlflow_experiment_tracking.md | MLflow setup, tracked metadata and UI usage |
@@ -303,9 +306,11 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | docs/probability_calibration.md | Calibration methodology, test metrics and applying the saved calibration mapping |
 | docs/threshold_optimization.md | Threshold strategies, relative error costs and configuration |
 | tests/test_model_drift.py | Unit tests for the model-data monitoring module |
+| tests/test_monitoring_store.py | SQLite persistence and history retrieval tests |
 | tests/test_model_benchmarking.py | Unit tests for benchmark rows and report validation |
 | tests/test_probability_calibration.py | Unit tests for calibration mappings, Brier score and reliability bins |
 | docs/model_drift_monitoring.md | Drift monitoring usage and PSI interpretation guide |
+| docs/durable_monitoring_storage.md | SQLite monitoring history schema, retention and query API |
 | src/monitoring_ui.py | Monitoring tab and live charts |
 | src/node_monitor_agent.py | Standalone worker host metrics endpoint |
 | docker/Dockerfile.spark | Project Spark runtime image |
@@ -326,12 +331,12 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 - Competition labels and historical data may not represent a current production population.
 - High predictive performance does not establish that a retention offer will causally prevent churn.
 - Threshold choice should account for intervention cost, campaign capacity and false-positive/false-negative trade-offs.
-- Monitoring time-series points are held in the active Streamlit session and are not a durable time-series database.
+- Live cluster telemetry charts are held in the active Streamlit session; model evaluation and uploaded-batch drift history are persisted separately in local SQLite.
 - Spark Standalone does not provide strict per-application host affinity. The dashboard's selected-host control is a required-host preflight, not a guarantee that tasks execute only on those hosts.
 
 ## 14. Further development
 
-Potential extensions include listening-activity feature aggregation, repeated rolling-origin backtesting across additional labelled cohorts, durable telemetry storage, automated worker service management and scheduled model retraining.
+Potential extensions include listening-activity feature aggregation, repeated rolling-origin backtesting across additional labelled cohorts, durable live infrastructure telemetry, automated worker service management and scheduled model retraining.
 
 ---
 
