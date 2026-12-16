@@ -13,6 +13,7 @@ from src.experiment_tracking import log_run
 from src.feature_contract import FEATURES
 from src.feature_engineering import build_cohort_features
 from src.model_explainability import extract_feature_importance
+from src.threshold_optimization import select_threshold
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,16 +145,21 @@ def main():
     validation_scores = (model.transform(validation)
                          .withColumn("churn_probability", vector_to_array("probability")[1]))
     validation_rows_data = validation_scores.select("label", "churn_probability").collect()
-    threshold_results = []
-    for threshold in [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70]:
-        tp = sum(r.label == 1 and r.churn_probability >= threshold for r in validation_rows_data)
-        fp = sum(r.label == 0 and r.churn_probability >= threshold for r in validation_rows_data)
-        fn = sum(r.label == 1 and r.churn_probability < threshold for r in validation_rows_data)
-        precision = tp / (tp + fp) if tp + fp else 0
-        recall = tp / (tp + fn) if tp + fn else 0
-        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0
-        threshold_results.append({"threshold": threshold, "precision": precision, "recall": recall, "f1": f1})
-    best = max(threshold_results, key=lambda item: item["f1"])
+    threshold_strategy = os.getenv("DECISION_THRESHOLD_STRATEGY", "f1").strip().lower()
+    min_precision = float(os.getenv("MIN_PRECISION_TARGET", "0.65"))
+    min_recall = float(os.getenv("MIN_RECALL_TARGET", "0.90"))
+    false_positive_cost = float(os.getenv("FALSE_POSITIVE_COST", "1.0"))
+    false_negative_cost = float(os.getenv("FALSE_NEGATIVE_COST", "1.0"))
+    threshold_selection = select_threshold(
+        [int(row.label) for row in validation_rows_data],
+        [float(row.churn_probability) for row in validation_rows_data],
+        strategy=threshold_strategy,
+        min_precision=min_precision,
+        min_recall=min_recall,
+        false_positive_cost=false_positive_cost,
+        false_negative_cost=false_negative_cost,
+    )
+    best = threshold_selection["metrics"]
 
     test_scores = (model.transform(test)
                    .withColumn("churn_probability", vector_to_array("probability")[1]))
@@ -191,7 +197,10 @@ def main():
         "validation_model_comparison": results,
         "selected_model": winner,
         "validation_threshold": best["threshold"],
+        "validation_threshold_strategy": threshold_strategy,
+        "validation_threshold_constraints": threshold_selection["constraints"],
         "validation_threshold_metrics": best,
+        "threshold_curve": threshold_selection["threshold_curve"],
         **test_metrics,
         "test_confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
         "features": FEATURES,
@@ -219,6 +228,11 @@ def main():
         mlflow.log_params({
             "selected_model": winner,
             "decision_threshold": best["threshold"],
+            "decision_threshold_strategy": threshold_strategy,
+            "false_positive_cost": false_positive_cost,
+            "false_negative_cost": false_negative_cost,
+            "min_precision_target": min_precision if threshold_strategy == "min_precision" else "not_used",
+            "min_recall_target": min_recall if threshold_strategy == "min_recall" else "not_used",
             "training_feature_cutoff": TRAIN_CUTOFF,
             "future_feature_cutoff": FUTURE_CUTOFF,
             "training_rows": train_rows,
@@ -227,6 +241,7 @@ def main():
         })
         mlflow.log_metrics({
             "validation_f1": best["f1"],
+            "validation_expected_cost_per_subscriber": best["expected_cost_per_subscriber"],
             **test_metrics,
         })
         mlflow.set_tags({**experiment_tags, "run_type": "temporal_selected_model"})

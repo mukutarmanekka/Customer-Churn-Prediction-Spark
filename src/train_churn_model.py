@@ -11,6 +11,7 @@ from src.feature_contract import FEATURES
 from src.experiment_tracking import log_run
 from src.feature_engineering import build_cohort_features
 from src.model_explainability import extract_feature_importance
+from src.threshold_optimization import select_threshold
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(os.getenv("OUTPUT_DIR", str(ROOT / "artifacts")))
@@ -131,17 +132,22 @@ def main():
     feature_importance = extract_feature_importance(model, features)
     val_scores = model.transform(val).withColumn("churn_probability", vector_to_array("probability")[1])
     val_rows = val_scores.select("label", "churn_probability").collect()
-    threshold_rows = []
-    for threshold in [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70]:
-        tp = sum(r.label == 1 and r.churn_probability >= threshold for r in val_rows)
-        fp = sum(r.label == 0 and r.churn_probability >= threshold for r in val_rows)
-        fn = sum(r.label == 1 and r.churn_probability < threshold for r in val_rows)
-        precision = tp / (tp + fp) if tp + fp else 0
-        recall = tp / (tp + fn) if tp + fn else 0
-        threshold_rows.append({"threshold": threshold, "precision": precision, "recall": recall,
-                               "f1": 2 * precision * recall / (precision + recall) if precision + recall else 0})
-    best = max(threshold_rows, key=lambda x: x["f1"])
-    threshold = best["threshold"]
+    threshold_strategy = os.getenv("DECISION_THRESHOLD_STRATEGY", "f1").strip().lower()
+    min_precision = float(os.getenv("MIN_PRECISION_TARGET", "0.65"))
+    min_recall = float(os.getenv("MIN_RECALL_TARGET", "0.90"))
+    false_positive_cost = float(os.getenv("FALSE_POSITIVE_COST", "1.0"))
+    false_negative_cost = float(os.getenv("FALSE_NEGATIVE_COST", "1.0"))
+    threshold_selection = select_threshold(
+        [int(row.label) for row in val_rows],
+        [float(row.churn_probability) for row in val_rows],
+        strategy=threshold_strategy,
+        min_precision=min_precision,
+        min_recall=min_recall,
+        false_positive_cost=false_positive_cost,
+        false_negative_cost=false_negative_cost,
+    )
+    best = threshold_selection["metrics"]
+    threshold = threshold_selection["threshold"]
 
     scored = model.transform(test).withColumn("churn_probability", vector_to_array("probability")[1])
     predictions = scored.withColumn("predicted_churn", (F.col("churn_probability") >= threshold).cast("int"))
@@ -165,7 +171,9 @@ def main():
         "test_rows": n, "label_distribution": {str(k): int(v) for k, v in class_counts.items()},
         "churn_rate": data.agg(F.avg("label")).first()[0],
         "validation_model_comparison": results, "selected_model": winner,
-        "validation_threshold": threshold, "validation_threshold_metrics": best,
+        "validation_threshold": threshold, "validation_threshold_strategy": threshold_strategy,
+        "validation_threshold_constraints": threshold_selection["constraints"],
+        "validation_threshold_metrics": best, "threshold_curve": threshold_selection["threshold_curve"],
         "test_pr_auc": pr.evaluate(scored), "test_roc_auc": roc.evaluate(scored),
         "test_precision": precision, "test_recall": recall,
         "test_f1": 2 * precision * recall / (precision + recall) if precision + recall else 0,
@@ -182,6 +190,7 @@ def main():
     final_metrics = {
         "validation_threshold": threshold,
         "validation_f1": best["f1"],
+        "validation_expected_cost_per_subscriber": best["expected_cost_per_subscriber"],
         "test_pr_auc": metrics["test_pr_auc"],
         "test_roc_auc": metrics["test_roc_auc"],
         "test_precision": precision,
@@ -193,6 +202,11 @@ def main():
         mlflow.log_params({
             "selected_model": winner,
             "decision_threshold": threshold,
+            "decision_threshold_strategy": threshold_strategy,
+            "false_positive_cost": false_positive_cost,
+            "false_negative_cost": false_negative_cost,
+            "min_precision_target": min_precision if threshold_strategy == "min_precision" else "not_used",
+            "min_recall_target": min_recall if threshold_strategy == "min_recall" else "not_used",
             "feature_count": len(features),
             "training_rows": counts.get("train", 0),
             "validation_rows": counts.get("validation", 0),
