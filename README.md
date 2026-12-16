@@ -105,10 +105,12 @@ The project uses the official **KKBox WSDM 2018 Churn Prediction Challenge** dat
 1. Create or sign in to your [Kaggle account](https://www.kaggle.com/).
 2. Open the [KKBox Churn Prediction Challenge — Data page](https://www.kaggle.com/competitions/kkbox-churn-prediction-challenge/data).
 3. Read and accept the competition rules if Kaggle prompts you to do so.
-4. Download the competition data archive and extract the following **three required CSV files**:
+4. Download the competition data archive and extract the following **three required CSV files** for the standard training workflow. For temporal validation, also obtain the two optional cohort files listed below:
    - `train.csv` — subscriber identifiers and the official `is_churn` target.
    - `transactions.csv` — payment, subscription plan, renewal and cancellation history.
    - `members_v3.csv` — registration, demographic and member attributes.
+   - `train_v2.csv` — optional labelled March 2017 expiry cohort for temporal validation.
+   - `transactions_v2.csv` — optional extended transaction history for temporal validation.
 5. Place the extracted files in this exact project directory structure:
 
 ```text
@@ -117,14 +119,16 @@ data/
     └── kkbox/
         ├── train.csv
         ├── transactions.csv
-        └── members_v3.csv
+        ├── members_v3.csv
+        ├── train_v2.csv             # optional: temporal validation
+        └── transactions_v2.csv     # optional: temporal validation
 ```
 
-The application setup uploads these files to HDFS under `/kkbox/input/`. **Do not rename the files or place them in a different directory.**
+The application setup uploads the three standard files to HDFS under `/kkbox/input/`. The optional temporal-validation files must be uploaded separately as described in [docs/temporal_validation.md](docs/temporal_validation.md). **Do not rename the files or place them in a different directory.**
 
 > **Dataset access:** The data is hosted by Kaggle, not by this repository. A Kaggle account and acceptance of the competition rules may be required. The raw dataset is intentionally excluded from Git because of its size and the competition's data-use terms. Do not upload or redistribute the competition files through this repository.
 
-**Feature cutoff:** 2017-02-28. Transaction records after this cutoff are excluded from feature construction.
+**Standard training feature cutoff:** 2017-01-31. This is the information boundary for the February 2017 expiry cohort; transactions after this date are excluded from its features. The temporal workflow builds the later March cohort with a separate 2017-02-28 cutoff.
 
 The current implementation does not aggregate the large listening activity logs (`user_logs.csv` and `user_logs_v2.csv`). These files are not required by the current pipeline.
 
@@ -151,7 +155,9 @@ The subscriber population is divided deterministically by subscriber hash:
 - Validation: 15%
 - Test: 15%
 
-This is a deterministic subscriber-level split, not a chronological holdout. The source labels do not provide a reliable per-subscriber event timestamp for a strict temporal evaluation in this implementation. Results should therefore be interpreted as a retrospective benchmark, not as a simulation of future production performance.
+This is a deterministic subscriber-level split within the February 2017 expiry cohort, not a chronological holdout. It remains the default workflow for repeatable model development. Its validation and test results should be interpreted as a within-cohort retrospective benchmark.
+
+For an out-of-time evaluation, use the separate [temporal validation workflow](docs/temporal_validation.md). It trains on the February expiry cohort with features available through 2017-01-31, then evaluates on the March expiry cohort using features available through 2017-02-28. The March cohort is split by subscriber hash into separate validation and test samples so threshold selection does not touch the final test sample.
 
 The validation set is used to compare models and select the operating threshold. The held-out test set is used for final reporting after model and threshold selection.
 
@@ -167,7 +173,7 @@ Validation PR-AUC is the primary model-selection metric because churn is the min
 
 ## 8. Reported benchmark results
 
-The metrics below are from the last fully completed and verified training artifact currently present when this report was prepared. A later successful run replaces the preserved successful result snapshot.
+The metrics below are preserved historical results from an earlier run, before the February-cohort feature cutoff was corrected to 2017-01-31. They are retained for traceability, but must not be treated as leakage-safe results or compared directly with the new temporal evaluation. Rerun training to produce results using the corrected cutoff. A later successful run replaces the preserved successful result snapshot.
 
 ### 8.1 Dataset split
 
@@ -279,6 +285,8 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | src/train_churn_model.py | PySpark feature engineering, model training, evaluation and prediction |
 | src/monitoring.py | Spark, HDFS, Docker, master and worker telemetry collection |
 | src/feature_contract.py | Shared model feature definitions used by training and drift monitoring |
+| src/feature_engineering.py | Shared cutoff-aware feature builder for each labelled cohort |
+| src/temporal_validation.py | February-to-March out-of-time validation and MLflow tracking |
 | src/model_drift.py | Training-reference batch drift analysis (PSI, missingness and prediction shifts) |
 | src/experiment_tracking.py | Small MLflow adapter for logging model experiment runs |
 | tests/test_experiment_tracking.py | Unit tests for experiment parameter and metric logging |
@@ -301,7 +309,7 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 ## 13. Limitations and responsible interpretation
 
 - Listening activity logs are not yet included in feature engineering.
-- The deterministic hash split is not a chronological validation strategy.
+- The default deterministic hash split is within the February cohort; use the separate two-cohort temporal workflow for an out-of-time benchmark.
 - Competition labels and historical data may not represent a current production population.
 - High predictive performance does not establish that a retention offer will causally prevent churn.
 - Threshold choice should account for intervention cost, campaign capacity and false-positive/false-negative trade-offs.
@@ -310,7 +318,7 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 
 ## 14. Further development
 
-Potential extensions include listening-activity feature aggregation, temporal backtesting, probability calibration, cost-sensitive threshold optimization, drift monitoring, durable telemetry storage, automated worker service management and scheduled model retraining.
+Potential extensions include listening-activity feature aggregation, repeated rolling-origin backtesting across additional labelled cohorts, probability calibration, cost-sensitive threshold optimization, durable telemetry storage, automated worker service management and scheduled model retraining.
 
 ---
 

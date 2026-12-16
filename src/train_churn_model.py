@@ -9,6 +9,7 @@ from pyspark.ml.functions import vector_to_array
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from src.feature_contract import FEATURES
 from src.experiment_tracking import log_run
+from src.feature_engineering import build_cohort_features
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(os.getenv("OUTPUT_DIR", str(ROOT / "artifacts")))
@@ -18,7 +19,7 @@ LABELS = os.getenv("LABELS_PATH", f"{HDFS_NAMENODE_URI}/kkbox/input/train.csv")
 TRANSACTIONS = os.getenv("TRANSACTIONS_PATH", f"{HDFS_NAMENODE_URI}/kkbox/input/transactions.csv")
 MEMBERS = os.getenv("MEMBERS_PATH", f"{HDFS_NAMENODE_URI}/kkbox/input/members_v3.csv")
 HDFS_OUTPUT_DIR = os.getenv("HDFS_OUTPUT_DIR", f"{HDFS_NAMENODE_URI}/kkbox/output")
-CUTOFF = "2017-02-28"
+CUTOFF = os.getenv("FEATURE_CUTOFF", "2017-01-31")
 
 def clear(path):
     if path.exists():
@@ -59,67 +60,13 @@ def main():
     experiment_tags = {
         "dataset": "KKBox WSDM 2018 Churn Prediction Challenge",
         "feature_cutoff": CUTOFF,
-        "split_strategy": "deterministic_subscriber_hash_70_15_15",
+        "split_strategy": "deterministic_subscriber_hash_70_15_15_within_february_cohort",
         "feature_count": len(FEATURES),
         "git_commit": os.getenv("GIT_COMMIT", "unknown"),
     }
 
-    labels = (spark.read.option("header", True).option("inferSchema", True).csv(LABELS)
-              .select("msno", F.col("is_churn").cast("double").alias("label"))
-              .dropna(subset=["msno", "label"]).dropDuplicates(["msno"]))
-
-    # Restrict the 21.5M-row transaction table to the labeled cohort before aggregation.
-    tx = (spark.read.option("header", True).option("inferSchema", True).csv(TRANSACTIONS)
-          .join(labels.select("msno"), "msno", "left_semi")
-          .withColumn("transaction_date", F.to_date(F.col("transaction_date").cast("string"), "yyyyMMdd"))
-          .withColumn("membership_expire_date", F.to_date(F.col("membership_expire_date").cast("string"), "yyyyMMdd"))
-          .filter(F.col("transaction_date").isNotNull() & (F.col("transaction_date") <= F.lit(CUTOFF)))
-          .withColumn("payment_plan_days", F.col("payment_plan_days").cast("double"))
-          .withColumn("plan_list_price", F.col("plan_list_price").cast("double"))
-          .withColumn("actual_amount_paid", F.col("actual_amount_paid").cast("double"))
-          .withColumn("is_auto_renew", F.col("is_auto_renew").cast("double"))
-          .withColumn("is_cancel", F.col("is_cancel").cast("double"))
-          .withColumn("payment_method_id", F.col("payment_method_id").cast("double")))
-
-    tx = tx.withColumn("days_from_cutoff", F.datediff(F.lit(CUTOFF), F.col("transaction_date")))
-    tx = tx.withColumn("recent_30", (F.col("days_from_cutoff") <= 30).cast("int"))
-    tx = tx.withColumn("recent_90", (F.col("days_from_cutoff") <= 90).cast("int"))
-    tx = tx.withColumn("recent_180", (F.col("days_from_cutoff") <= 180).cast("int"))
-
-    agg = tx.groupBy("msno").agg(
-        F.count("*").alias("transaction_count"),
-        F.sum("actual_amount_paid").alias("lifetime_amount_paid"),
-        F.avg("actual_amount_paid").alias("avg_amount_paid"),
-        F.avg("plan_list_price").alias("avg_plan_price"),
-        F.avg("payment_plan_days").alias("avg_plan_days"),
-        F.avg("is_auto_renew").alias("auto_renew_rate"),
-        F.avg("is_cancel").alias("cancel_rate"),
-        F.min("days_from_cutoff").alias("days_since_last_transaction"),
-        F.sum("recent_30").alias("transactions_last_30d"),
-        F.sum("recent_90").alias("transactions_last_90d"),
-        F.sum("recent_180").alias("transactions_last_180d"),
-        F.sum(F.when(F.col("recent_90") == 1, F.col("actual_amount_paid")).otherwise(0)).alias("amount_last_90d"),
-        F.max_by("payment_method_id", "transaction_date").alias("last_payment_method"),
-        F.max_by("is_auto_renew", "transaction_date").alias("last_auto_renew"),
-        F.max_by("is_cancel", "transaction_date").alias("last_cancel"),
-        F.max("membership_expire_date").alias("latest_expiry_date")
-    )
-
-    members = (spark.read.option("header", True).option("inferSchema", True).csv(MEMBERS)
-               .select("msno", "city", "bd", "gender", "registered_via", "registration_init_time")
-               .dropDuplicates(["msno"])
-               .withColumn("registration_date", F.to_date(F.col("registration_init_time").cast("string"), "yyyyMMdd"))
-               .withColumn("registration_days", F.datediff(F.lit(CUTOFF), F.col("registration_date")))
-               .withColumn("bd", F.col("bd").cast("double"))
-               .withColumn("bd", F.when((F.col("bd") >= 10) & (F.col("bd") <= 100), F.col("bd")).otherwise(None))
-               .withColumn("city", F.col("city").cast("double"))
-               .withColumn("registered_via", F.col("registered_via").cast("double"))
-               .withColumn("gender_code", F.when(F.col("gender") == "male", 1.0).when(F.col("gender") == "female", 2.0).otherwise(0.0))
-               .select("msno", "city", "bd", "registered_via", "gender_code", "registration_days"))
-
-    data = (labels.join(agg, "msno", "left").join(members, "msno", "left")
-            .fillna(0))
-    # Stable hash split; the official competition labels do not expose a usable event timestamp.
+    data = build_cohort_features(spark, LABELS, TRANSACTIONS, MEMBERS, CUTOFF)
+    # Stable hash split within the February cohort; use src.temporal_validation for a later-cohort holdout.
     data = data.withColumn("bucket", F.pmod(F.xxhash64("msno"), F.lit(100)))
     data = data.withColumn("split", F.when(F.col("bucket") < 70, "train")
                            .when(F.col("bucket") < 85, "validation").otherwise("test")).cache()
@@ -209,7 +156,7 @@ def main():
     specificity = tn / (tn + fp) if tn + fp else 0
     metrics = {
         "dataset": "KKBox WSDM 2018 Churn Prediction Challenge",
-        "objective": "Predict subscriber churn using pre-2017-02-28 subscription and member history",
+        "objective": f"Predict subscriber churn using subscription and member history available through {CUTOFF}",
         "label_definition": "Official is_churn target supplied by the competition",
         "feature_cutoff": CUTOFF,
         "training_rows": counts.get("train", 0), "validation_rows": counts.get("validation", 0),
