@@ -39,6 +39,4 @@ the MLflow store is under the project-mounted `artifacts` directory.
 - `MLFLOW_EXPERIMENT_NAME`: optional experiment name; defaults to
   `KKBox-Customer-Churn`.
 
-The split is still the existing deterministic subscriber-hash 70/15/15 split.
-MLflow makes those experiments comparable and auditable; it does not remove
-the current split's temporal-validation limitation.
+The standard training workflow uses a deterministic subscriber-hash 70/15/15 split within the February 2017 expiry cohort. For a genuine later-cohort evaluation, run `src.temporal_validation`; it records a separate `KKBox-Customer-Churn-Temporal` experiment by default, with February training and March validation/test cohorts. See [temporal validation](temporal_validation.md) for the required data and command.
