@@ -602,6 +602,22 @@ with results_tab:
                         st.dataframe(matrix, use_container_width=True)
                         st.caption(f"Decision threshold selected on validation data: {metrics['validation_threshold']:.2f}")
 
+                    importance_rows = metrics.get("feature_importance", [])
+                    if importance_rows:
+                        st.subheader("Global model feature importance")
+                        importance = pd.DataFrame(importance_rows).head(15).sort_values("importance")
+                        st.plotly_chart(px.bar(
+                            importance, x="importance", y="feature", orientation="h",
+                            text=importance["importance"].map(lambda value: f"{value:.1%}"),
+                            title="Top 15 features by relative model importance"
+                        ), use_container_width=True)
+                        method = importance_rows[0].get("method", "model-native importance")
+                        st.caption(
+                            f"Explanation method: {method}. Importance is relative to this fitted model, "
+                            "not a causal effect. For logistic regression, raw_score retains coefficient direction."
+                        )
+                        st.dataframe(pd.DataFrame(importance_rows), use_container_width=True, hide_index=True)
+
                     left, right = st.columns(2)
                     with left:
                         st.subheader("Subscriber risk segments")

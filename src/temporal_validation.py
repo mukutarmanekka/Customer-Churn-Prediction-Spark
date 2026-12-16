@@ -12,6 +12,7 @@ from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from src.experiment_tracking import log_run
 from src.feature_contract import FEATURES
 from src.feature_engineering import build_cohort_features
+from src.model_explainability import extract_feature_importance
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -139,6 +140,7 @@ def main():
 
     winner = max(results, key=lambda item: item["validation_pr_auc"])["model"]
     model = fitted[winner]
+    feature_importance = extract_feature_importance(model, FEATURES)
     validation_scores = (model.transform(validation)
                          .withColumn("churn_probability", vector_to_array("probability")[1]))
     validation_rows_data = validation_scores.select("label", "churn_probability").collect()
@@ -193,6 +195,7 @@ def main():
         **test_metrics,
         "test_confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
         "features": FEATURES,
+        "feature_importance": feature_importance,
         "experiment_tracking": {
             "experiment_name": experiment_name,
             "tracking_uri": tracking_uri,
@@ -208,6 +211,8 @@ def main():
 
     OUT.mkdir(parents=True, exist_ok=True)
     metrics_path = OUT / "temporal_validation_metrics.json"
+    feature_importance_path = OUT / "temporal_feature_importance.json"
+    feature_importance_path.write_text(json.dumps(feature_importance, indent=2), encoding="utf-8")
     with mlflow.start_run(run_name=f"temporal-selected-{winner}") as run:
         metrics["experiment_tracking"]["selected_run_id"] = run.info.run_id
         metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
@@ -226,6 +231,7 @@ def main():
         })
         mlflow.set_tags({**experiment_tags, "run_type": "temporal_selected_model"})
         mlflow.log_artifact(str(metrics_path))
+        mlflow.log_artifact(str(feature_importance_path))
         mlflow.log_artifact(str(ROOT / "src" / "feature_contract.py"))
     print(json.dumps(metrics, indent=2))
     spark.stop()

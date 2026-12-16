@@ -10,6 +10,7 @@ from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from src.feature_contract import FEATURES
 from src.experiment_tracking import log_run
 from src.feature_engineering import build_cohort_features
+from src.model_explainability import extract_feature_importance
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(os.getenv("OUTPUT_DIR", str(ROOT / "artifacts")))
@@ -127,6 +128,7 @@ def main():
 
     winner = max(results, key=lambda x: x["validation_pr_auc"])["model"]
     model = fitted[winner]
+    feature_importance = extract_feature_importance(model, features)
     val_scores = model.transform(val).withColumn("churn_probability", vector_to_array("probability")[1])
     val_rows = val_scores.select("label", "churn_probability").collect()
     threshold_rows = []
@@ -170,10 +172,13 @@ def main():
         "test_specificity": specificity, "test_balanced_accuracy": (recall + specificity) / 2,
         "test_accuracy": (tn + tp) / n,
         "test_confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
-        "features": features, "created_at": datetime.now(timezone.utc).isoformat()
+        "features": features, "feature_importance": feature_importance,
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
     OUT.mkdir(parents=True, exist_ok=True)
     metrics_path = OUT / "metrics.json"
+    feature_importance_path = OUT / "feature_importance.json"
+    feature_importance_path.write_text(json.dumps(feature_importance, indent=2), encoding="utf-8")
     final_metrics = {
         "validation_threshold": threshold,
         "validation_f1": best["f1"],
@@ -209,6 +214,7 @@ def main():
         }
         metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         mlflow.log_artifact(str(metrics_path))
+        mlflow.log_artifact(str(feature_importance_path))
         mlflow.log_artifact(str(ROOT / "src" / "feature_contract.py"))
     hdfs_root = HDFS_OUTPUT_DIR.rstrip("/")
     hdfs_predictions = hdfs_root + "/predictions"
