@@ -280,6 +280,9 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | src/monitoring.py | Spark, HDFS, Docker, master and worker telemetry collection |
 | src/feature_contract.py | Shared model feature definitions used by training and drift monitoring |
 | src/model_drift.py | Training-reference batch drift analysis (PSI, missingness and prediction shifts) |
+| src/experiment_tracking.py | Small MLflow adapter for logging model experiment runs |
+| tests/test_experiment_tracking.py | Unit tests for experiment parameter and metric logging |
+| docs/mlflow_experiment_tracking.md | MLflow setup, tracked metadata and UI usage |
 | tests/test_model_drift.py | Unit tests for the model-data monitoring module |
 | docs/model_drift_monitoring.md | Drift monitoring usage and PSI interpretation guide |
 | src/monitoring_ui.py | Monitoring tab and live charts |

@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import socket
+import shlex
 import threading
 import time
 from datetime import datetime, timezone
@@ -248,7 +249,13 @@ def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_wo
     if output_permissions.returncode:
         raise RuntimeError(output_permissions.stderr or output_permissions.stdout)
 
-    command = (f"export HDFS_MASTER_HOST={driver_host} "
+    revision = run_command(["git", "rev-parse", "HEAD"], timeout=15)
+    git_commit = revision.stdout.strip() if revision.returncode == 0 else "unknown"
+    mlflow_tracking_uri = os.getenv("MLFLOW_TRACKING_URI", "file:/opt/project/artifacts/mlruns")
+    mlflow_experiment_name = os.getenv("MLFLOW_EXPERIMENT_NAME", "KKBox-Customer-Churn")
+    command = (f"export MLFLOW_TRACKING_URI={shlex.quote(mlflow_tracking_uri)} "
+               f"MLFLOW_EXPERIMENT_NAME={shlex.quote(mlflow_experiment_name)} "
+               f"GIT_PYTHON_REFRESH=quiet GIT_COMMIT={git_commit} HDFS_MASTER_HOST={driver_host} "
                f"LABELS_PATH=hdfs://{driver_host}:9000/kkbox/input/train.csv "
                f"TRANSACTIONS_PATH=hdfs://{driver_host}:9000/kkbox/input/transactions.csv "
                f"MEMBERS_PATH=hdfs://{driver_host}:9000/kkbox/input/members_v3.csv "
@@ -559,6 +566,15 @@ with results_tab:
                 else:
                     df = pd.concat([pd.read_csv(path) for path in prediction_files], ignore_index=True)
                     st.caption(f"Last completed run: {metrics.get('created_at', 'unknown')} | Feature cutoff: {metrics['feature_cutoff']} | Split: deterministic 70/15/15 subscriber hash")
+                    tracking = metrics.get("experiment_tracking")
+                    if tracking:
+                        with st.expander("MLflow experiment tracking"):
+                            st.write(f"**Experiment:** {tracking['experiment_name']}")
+                            st.caption(f"Tracking store: {tracking['tracking_uri']}")
+                            st.write(f"**Selected run ID:** `{tracking['selected_run_id']}`")
+                            st.json(tracking["candidate_run_ids"])
+                            st.code("mlflow ui --backend-store-uri artifacts/mlruns --host 127.0.0.1 --port 5000", language="powershell")
+                            st.caption("Run the command from the project root to compare logged parameters and metrics in the MLflow UI.")
                     a, b, c, d = st.columns(4)
                     a.metric("Held-out subscribers", f"{metrics['test_rows']:,}")
                     b.metric("Observed churn rate", f"{metrics['churn_rate']:.1%}")
