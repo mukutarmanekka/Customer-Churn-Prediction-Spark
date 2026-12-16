@@ -1,6 +1,7 @@
 import json, os, shutil
 from pathlib import Path
 from datetime import datetime, timezone
+import time
 from pyspark.sql import SparkSession, functions as F
 from pyspark.ml import Pipeline
 from pyspark.ml.feature import VectorAssembler, StandardScaler
@@ -12,6 +13,7 @@ from src.experiment_tracking import log_run
 from src.feature_engineering import build_cohort_features
 from src.model_explainability import extract_feature_importance
 from src.threshold_optimization import select_threshold
+from src.model_benchmarking import build_candidate_benchmark, build_benchmark_report
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(os.getenv("OUTPUT_DIR", str(ROOT / "artifacts")))
@@ -98,15 +100,59 @@ def main():
     ]
     pr = BinaryClassificationEvaluator(labelCol="label", metricName="areaUnderPR")
     roc = BinaryClassificationEvaluator(labelCol="label", metricName="areaUnderROC")
-    results, fitted = [], {}
+    threshold_strategy = os.getenv("DECISION_THRESHOLD_STRATEGY", "f1").strip().lower()
+    min_precision = float(os.getenv("MIN_PRECISION_TARGET", "0.65"))
+    min_recall = float(os.getenv("MIN_RECALL_TARGET", "0.90"))
+    false_positive_cost = float(os.getenv("FALSE_POSITIVE_COST", "1.0"))
+    false_negative_cost = float(os.getenv("FALSE_NEGATIVE_COST", "1.0"))
+    results, fitted, threshold_selections = [], {}, {}
     candidate_run_ids = {}
     for name, estimator in candidates:
+        fit_started = time.perf_counter()
         model = Pipeline(stages=[assembler, scaler, estimator]).fit(train)
-        validation = model.transform(val)
+        fit_seconds = time.perf_counter() - fit_started
+
+        scoring_started = time.perf_counter()
+        validation_scores = (model.transform(val)
+                             .withColumn("churn_probability", vector_to_array("probability")[1])
+                             .cache())
+        validation_pr_auc = pr.evaluate(validation_scores)
+        validation_roc_auc = roc.evaluate(validation_scores)
+        validation_rows = validation_scores.select("label", "churn_probability").collect()
+        try:
+            threshold_selection = select_threshold(
+                [int(row.label) for row in validation_rows],
+                [float(row.churn_probability) for row in validation_rows],
+                strategy=threshold_strategy,
+                min_precision=min_precision,
+                min_recall=min_recall,
+                false_positive_cost=false_positive_cost,
+                false_negative_cost=false_negative_cost,
+            )
+        except ValueError as exc:
+            if threshold_strategy not in {"min_precision", "min_recall"} or not str(exc).startswith("No candidate threshold meets minimum"):
+                raise
+            threshold_selection = None
+        validation_scoring_seconds = time.perf_counter() - scoring_started
+        validation_scores.unpersist()
+
+        benchmark_row = build_candidate_benchmark(
+            name, fit_seconds, validation_scoring_seconds,
+            validation_pr_auc, validation_roc_auc, threshold_selection,
+        )
         validation_metrics = {
-            "validation_pr_auc": pr.evaluate(validation),
-            "validation_roc_auc": roc.evaluate(validation),
+            "validation_pr_auc": validation_pr_auc,
+            "validation_roc_auc": validation_roc_auc,
+            "fit_seconds": fit_seconds,
+            "validation_scoring_seconds": validation_scoring_seconds,
         }
+        if threshold_selection is not None:
+            validation_metrics.update({
+                "validation_precision": benchmark_row["validation_precision"],
+                "validation_recall": benchmark_row["validation_recall"],
+                "validation_f1": benchmark_row["validation_f1"],
+                "validation_threshold": benchmark_row["validation_threshold"],
+            })
         estimator_params = {
             f"estimator_{param.name}": value
             for param, value in estimator.extractParamMap().items()
@@ -120,34 +166,34 @@ def main():
                 "training_rows": counts.get("train", 0),
                 "validation_rows": counts.get("validation", 0),
                 "feature_cutoff": CUTOFF,
+                "decision_threshold_strategy": threshold_strategy,
             },
             metrics=validation_metrics,
             tags={**experiment_tags, "run_type": "candidate", "model": name},
         )
-        results.append({"model": name, **validation_metrics})
+        results.append(benchmark_row)
         fitted[name] = model
+        threshold_selections[name] = threshold_selection
 
-    winner = max(results, key=lambda x: x["validation_pr_auc"])["model"]
-    model = fitted[winner]
-    feature_importance = extract_feature_importance(model, features)
-    val_scores = model.transform(val).withColumn("churn_probability", vector_to_array("probability")[1])
-    val_rows = val_scores.select("label", "churn_probability").collect()
-    threshold_strategy = os.getenv("DECISION_THRESHOLD_STRATEGY", "f1").strip().lower()
-    min_precision = float(os.getenv("MIN_PRECISION_TARGET", "0.65"))
-    min_recall = float(os.getenv("MIN_RECALL_TARGET", "0.90"))
-    false_positive_cost = float(os.getenv("FALSE_POSITIVE_COST", "1.0"))
-    false_negative_cost = float(os.getenv("FALSE_NEGATIVE_COST", "1.0"))
-    threshold_selection = select_threshold(
-        [int(row.label) for row in val_rows],
-        [float(row.churn_probability) for row in val_rows],
-        strategy=threshold_strategy,
-        min_precision=min_precision,
-        min_recall=min_recall,
-        false_positive_cost=false_positive_cost,
-        false_negative_cost=false_negative_cost,
+    benchmark_report = build_benchmark_report(
+        "within_cohort",
+        "Deterministic subscriber hash split: 70% train, 15% validation, 15% test within February 2017 cohort.",
+        counts.get("train", 0),
+        counts.get("validation", 0),
+        len(features),
+        threshold_strategy,
+        results,
     )
+    winner = benchmark_report["selected_model_by_validation_pr_auc"]
+    model = fitted[winner]
+    threshold_selection = threshold_selections[winner]
+    if threshold_selection is None:
+        raise ValueError(
+            f"Selected model {winner} cannot satisfy the configured {threshold_strategy} threshold constraint."
+        )
     best = threshold_selection["metrics"]
     threshold = threshold_selection["threshold"]
+    feature_importance = extract_feature_importance(model, features)
 
     scored = model.transform(test).withColumn("churn_probability", vector_to_array("probability")[1])
     predictions = scored.withColumn("predicted_churn", (F.col("churn_probability") >= threshold).cast("int"))
@@ -170,7 +216,7 @@ def main():
         "training_rows": counts.get("train", 0), "validation_rows": counts.get("validation", 0),
         "test_rows": n, "label_distribution": {str(k): int(v) for k, v in class_counts.items()},
         "churn_rate": data.agg(F.avg("label")).first()[0],
-        "validation_model_comparison": results, "selected_model": winner,
+        "validation_model_comparison": results, "model_benchmark": benchmark_report, "selected_model": winner,
         "validation_threshold": threshold, "validation_threshold_strategy": threshold_strategy,
         "validation_threshold_constraints": threshold_selection["constraints"],
         "validation_threshold_metrics": best, "threshold_curve": threshold_selection["threshold_curve"],
@@ -186,6 +232,8 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     metrics_path = OUT / "metrics.json"
     feature_importance_path = OUT / "feature_importance.json"
+    benchmark_path = OUT / "benchmark_standard.json"
+    benchmark_path.write_text(json.dumps(benchmark_report, indent=2), encoding="utf-8")
     feature_importance_path.write_text(json.dumps(feature_importance, indent=2), encoding="utf-8")
     final_metrics = {
         "validation_threshold": threshold,
@@ -229,6 +277,7 @@ def main():
         metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         mlflow.log_artifact(str(metrics_path))
         mlflow.log_artifact(str(feature_importance_path))
+        mlflow.log_artifact(str(benchmark_path))
         mlflow.log_artifact(str(ROOT / "src" / "feature_contract.py"))
     hdfs_root = HDFS_OUTPUT_DIR.rstrip("/")
     hdfs_predictions = hdfs_root + "/predictions"

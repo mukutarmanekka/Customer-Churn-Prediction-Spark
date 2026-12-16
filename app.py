@@ -338,9 +338,12 @@ def train_model(worker_mode, local_count, physical_worker_host, hybrid_docker_wo
     if not reference_parts or not any(path.stat().st_size > 0 for path in reference_parts):
         raise RuntimeError("Training returned success, but no non-empty training drift reference was copied from HDFS.")
     metrics_path = ART / "metrics.json"
+    benchmark_path = ART / "benchmark_standard.json"
     if not metrics_path.exists() or json.loads(metrics_path.read_text(encoding="utf-8")).get("dataset") != "KKBox WSDM 2018 Churn Prediction Challenge":
         raise RuntimeError("Training returned success, but a valid KKBox metrics.json was not produced.")
-    append_training_log(log_path, "Verified predictions, saved model and metrics.json.")
+    if not benchmark_path.is_file() or not json.loads(benchmark_path.read_text(encoding="utf-8")).get("candidates"):
+        raise RuntimeError("Training returned success, but a valid standard model benchmark report was not produced.")
+    append_training_log(log_path, "Verified predictions, saved model, metrics and benchmark report.")
 
 def snapshot_successful_run(run_metadata, started_at):
     """Keep an immutable copy of the most recent verified successful result set."""
@@ -348,9 +351,10 @@ def snapshot_successful_run(run_metadata, started_at):
     source_predictions = ART / "predictions"
     source_model = ART / "model"
     source_reference = ART / "drift_reference"
+    source_benchmark = ART / "benchmark_standard.json"
     if (not source_metrics.is_file() or not source_predictions.is_dir() or not source_model.is_dir()
-            or not source_reference.is_dir()):
-        raise RuntimeError("Cannot preserve successful results: metrics, predictions, model or drift reference artifacts are missing.")
+            or not source_reference.is_dir() or not source_benchmark.is_file()):
+        raise RuntimeError("Cannot preserve successful results: metrics, predictions, model, drift reference or benchmark report is missing.")
 
     snapshot_tmp = ART / "last_successful.tmp"
     snapshot_dir = ART / "last_successful"
@@ -361,6 +365,7 @@ def snapshot_successful_run(run_metadata, started_at):
     shutil.copytree(source_predictions, snapshot_tmp / "predictions")
     shutil.copytree(source_model, snapshot_tmp / "model")
     shutil.copytree(source_reference, snapshot_tmp / "drift_reference")
+    shutil.copy2(source_benchmark, snapshot_tmp / "benchmark_standard.json")
     metadata = {
         **run_metadata,
         "state": "COMPLETED",
@@ -672,6 +677,72 @@ with results_tab:
                                 st.caption(
                                     "The expected cost uses the relative false-positive and false-negative weights "
                                     "configured for this run. It is a comparison score, not a monetary estimate."
+                                )
+
+                    standard_benchmark_path = result_root / "benchmark_standard.json"
+                    if standard_benchmark_path.is_file():
+                        standard_benchmark = json.loads(standard_benchmark_path.read_text(encoding="utf-8"))
+                        standard_rows = standard_benchmark.get("candidates", [])
+                        if standard_rows:
+                            st.subheader("Model benchmark")
+                            st.caption(
+                                f"Within-cohort benchmark | {standard_benchmark['training_rows']:,} training rows | "
+                                f"{standard_benchmark['validation_rows']:,} validation rows | "
+                                f"{standard_benchmark['feature_count']} features | "
+                                f"Recorded {standard_benchmark['created_at']}"
+                            )
+                            standard_frame = pd.DataFrame(standard_rows)
+                            benchmark_left, benchmark_right = st.columns(2)
+                            with benchmark_left:
+                                st.plotly_chart(px.bar(
+                                    standard_frame, x="model", y="fit_seconds", color="model",
+                                    text_auto=".1f", title="Candidate training time (seconds)"
+                                ), use_container_width=True)
+                            with benchmark_right:
+                                st.plotly_chart(px.bar(
+                                    standard_frame, x="model", y="validation_pr_auc", color="model",
+                                    text_auto=".3f", title="Candidate validation PR-AUC"
+                                ), use_container_width=True)
+                            st.dataframe(standard_frame, use_container_width=True, hide_index=True)
+
+                            temporal_benchmark_path = ART / "benchmark_temporal.json"
+                            if temporal_benchmark_path.is_file():
+                                temporal_benchmark = json.loads(temporal_benchmark_path.read_text(encoding="utf-8"))
+                                temporal_rows = temporal_benchmark.get("candidates", [])
+                                if temporal_rows:
+                                    st.subheader("Within-cohort vs out-of-time benchmark")
+                                    st.caption(
+                                        f"Temporal report recorded {temporal_benchmark['created_at']}. "
+                                        "These protocols use different cohorts and split designs; compare the "
+                                        "validation metrics as separate evaluation settings, not as a controlled experiment."
+                                    )
+                                    combined_rows = [
+                                        {"protocol": "Within-cohort", **row} for row in standard_rows
+                                    ] + [
+                                        {"protocol": "Out-of-time", **row} for row in temporal_rows
+                                    ]
+                                    combined_frame = pd.DataFrame(combined_rows)
+                                    st.plotly_chart(px.bar(
+                                        combined_frame, x="model", y="validation_pr_auc", color="protocol",
+                                        barmode="group", text_auto=".3f",
+                                        title="Validation PR-AUC by model and evaluation protocol"
+                                    ), use_container_width=True)
+                                    st.dataframe(
+                                        combined_frame[[
+                                            "protocol", "model", "validation_pr_auc", "validation_roc_auc",
+                                            "validation_precision", "validation_recall", "validation_f1",
+                                            "fit_seconds", "validation_scoring_seconds",
+                                        ]],
+                                        use_container_width=True, hide_index=True
+                                    )
+                                    st.caption(
+                                        "Training and scoring times depend on cluster size, hardware, cache state "
+                                        "and concurrent workload. Treat them as run-specific measurements."
+                                    )
+                            else:
+                                st.info(
+                                    "Run the separate temporal validation workflow to add an out-of-time benchmark "
+                                    "for the February-to-March cohort."
                                 )
 
                     importance_rows = metrics.get("feature_importance", [])
