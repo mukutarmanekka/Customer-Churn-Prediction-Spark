@@ -1,5 +1,6 @@
 import json, os
 from datetime import datetime, timezone
+import time
 from pathlib import Path
 
 from pyspark.sql import SparkSession, functions as F
@@ -14,6 +15,7 @@ from src.feature_contract import FEATURES
 from src.feature_engineering import build_cohort_features
 from src.model_explainability import extract_feature_importance
 from src.threshold_optimization import select_threshold
+from src.model_benchmarking import build_candidate_benchmark, build_benchmark_report
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,14 +115,58 @@ def main():
         "feature_count": str(len(FEATURES)),
     }
 
-    results, fitted, candidate_run_ids = [], {}, {}
+    threshold_strategy = os.getenv("DECISION_THRESHOLD_STRATEGY", "f1").strip().lower()
+    min_precision = float(os.getenv("MIN_PRECISION_TARGET", "0.65"))
+    min_recall = float(os.getenv("MIN_RECALL_TARGET", "0.90"))
+    false_positive_cost = float(os.getenv("FALSE_POSITIVE_COST", "1.0"))
+    false_negative_cost = float(os.getenv("FALSE_NEGATIVE_COST", "1.0"))
+    results, fitted, candidate_run_ids, threshold_selections = [], {}, {}, {}
     for name, estimator in candidates:
+        fit_started = time.perf_counter()
         model = Pipeline(stages=[assembler, scaler, estimator]).fit(train)
-        validation_scores = model.transform(validation)
+        fit_seconds = time.perf_counter() - fit_started
+
+        scoring_started = time.perf_counter()
+        validation_scores = (model.transform(validation)
+                             .withColumn("churn_probability", vector_to_array("probability")[1])
+                             .cache())
+        validation_pr_auc = pr.evaluate(validation_scores)
+        validation_roc_auc = roc.evaluate(validation_scores)
+        validation_rows_data = validation_scores.select("label", "churn_probability").collect()
+        try:
+            threshold_selection = select_threshold(
+                [int(row.label) for row in validation_rows_data],
+                [float(row.churn_probability) for row in validation_rows_data],
+                strategy=threshold_strategy,
+                min_precision=min_precision,
+                min_recall=min_recall,
+                false_positive_cost=false_positive_cost,
+                false_negative_cost=false_negative_cost,
+            )
+        except ValueError as exc:
+            if threshold_strategy not in {"min_precision", "min_recall"} or not str(exc).startswith("No candidate threshold meets minimum"):
+                raise
+            threshold_selection = None
+        validation_scoring_seconds = time.perf_counter() - scoring_started
+        validation_scores.unpersist()
+
+        benchmark_row = build_candidate_benchmark(
+            name, fit_seconds, validation_scoring_seconds,
+            validation_pr_auc, validation_roc_auc, threshold_selection,
+        )
         validation_metrics = {
-            "validation_pr_auc": pr.evaluate(validation_scores),
-            "validation_roc_auc": roc.evaluate(validation_scores),
+            "validation_pr_auc": validation_pr_auc,
+            "validation_roc_auc": validation_roc_auc,
+            "fit_seconds": fit_seconds,
+            "validation_scoring_seconds": validation_scoring_seconds,
         }
+        if threshold_selection is not None:
+            validation_metrics.update({
+                "validation_precision": benchmark_row["validation_precision"],
+                "validation_recall": benchmark_row["validation_recall"],
+                "validation_f1": benchmark_row["validation_f1"],
+                "validation_threshold": benchmark_row["validation_threshold"],
+            })
         params = {f"estimator_{p.name}": v for p, v in estimator.extractParamMap().items()}
         candidate_run_ids[name] = log_run(
             mlflow,
@@ -132,34 +178,33 @@ def main():
                 "future_validation_rows": validation_rows,
                 "training_feature_cutoff": TRAIN_CUTOFF,
                 "future_feature_cutoff": FUTURE_CUTOFF,
+                "decision_threshold_strategy": threshold_strategy,
             },
             metrics=validation_metrics,
             tags={**experiment_tags, "run_type": "temporal_candidate", "model": name},
         )
-        results.append({"model": name, **validation_metrics})
+        results.append(benchmark_row)
         fitted[name] = model
+        threshold_selections[name] = threshold_selection
 
-    winner = max(results, key=lambda item: item["validation_pr_auc"])["model"]
-    model = fitted[winner]
-    feature_importance = extract_feature_importance(model, FEATURES)
-    validation_scores = (model.transform(validation)
-                         .withColumn("churn_probability", vector_to_array("probability")[1]))
-    validation_rows_data = validation_scores.select("label", "churn_probability").collect()
-    threshold_strategy = os.getenv("DECISION_THRESHOLD_STRATEGY", "f1").strip().lower()
-    min_precision = float(os.getenv("MIN_PRECISION_TARGET", "0.65"))
-    min_recall = float(os.getenv("MIN_RECALL_TARGET", "0.90"))
-    false_positive_cost = float(os.getenv("FALSE_POSITIVE_COST", "1.0"))
-    false_negative_cost = float(os.getenv("FALSE_NEGATIVE_COST", "1.0"))
-    threshold_selection = select_threshold(
-        [int(row.label) for row in validation_rows_data],
-        [float(row.churn_probability) for row in validation_rows_data],
-        strategy=threshold_strategy,
-        min_precision=min_precision,
-        min_recall=min_recall,
-        false_positive_cost=false_positive_cost,
-        false_negative_cost=false_negative_cost,
+    benchmark_report = build_benchmark_report(
+        "out_of_time",
+        "Train on February 2017 expiry cohort; validate on a deterministic 50% subscriber-hash partition of the March 2017 expiry cohort.",
+        train_rows,
+        validation_rows,
+        len(FEATURES),
+        threshold_strategy,
+        results,
     )
+    winner = benchmark_report["selected_model_by_validation_pr_auc"]
+    model = fitted[winner]
+    threshold_selection = threshold_selections[winner]
+    if threshold_selection is None:
+        raise ValueError(
+            f"Selected model {winner} cannot satisfy the configured {threshold_strategy} threshold constraint."
+        )
     best = threshold_selection["metrics"]
+    feature_importance = extract_feature_importance(model, FEATURES)
 
     test_scores = (model.transform(test)
                    .withColumn("churn_probability", vector_to_array("probability")[1]))
@@ -195,6 +240,7 @@ def main():
         "test_rows": test_rows,
         "training_label_distribution": {str(k): int(v) for k, v in train_counts.items()},
         "validation_model_comparison": results,
+        "model_benchmark": benchmark_report,
         "selected_model": winner,
         "validation_threshold": best["threshold"],
         "validation_threshold_strategy": threshold_strategy,
@@ -221,6 +267,8 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     metrics_path = OUT / "temporal_validation_metrics.json"
     feature_importance_path = OUT / "temporal_feature_importance.json"
+    benchmark_path = OUT / "benchmark_temporal.json"
+    benchmark_path.write_text(json.dumps(benchmark_report, indent=2), encoding="utf-8")
     feature_importance_path.write_text(json.dumps(feature_importance, indent=2), encoding="utf-8")
     with mlflow.start_run(run_name=f"temporal-selected-{winner}") as run:
         metrics["experiment_tracking"]["selected_run_id"] = run.info.run_id
@@ -247,6 +295,7 @@ def main():
         mlflow.set_tags({**experiment_tags, "run_type": "temporal_selected_model"})
         mlflow.log_artifact(str(metrics_path))
         mlflow.log_artifact(str(feature_importance_path))
+        mlflow.log_artifact(str(benchmark_path))
         mlflow.log_artifact(str(ROOT / "src" / "feature_contract.py"))
     print(json.dumps(metrics, indent=2))
     spark.stop()

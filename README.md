@@ -230,7 +230,8 @@ The Results tab contains:
 - Held-out subscriber count and observed churn rate.
 - Selected model and test PR-AUC.
 - Test ROC-AUC, precision, recall and F1.
-- Validation model-comparison chart and table.
+- Validation model-comparison chart and table, including candidate fit/scoring times and threshold-based metrics.
+- Structured benchmark report for within-cohort evaluation, with an optional side-by-side view when the temporal report is available.
 - Held-out confusion matrix.
 - Subscriber risk-segment distribution.
 - Churn-probability histogram.
@@ -289,14 +290,17 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | src/feature_engineering.py | Shared cutoff-aware feature builder for each labelled cohort |
 | src/temporal_validation.py | February-to-March out-of-time validation and MLflow tracking |
 | src/model_explainability.py | Model-native feature importance for Spark MLlib classifiers |
+| src/model_benchmarking.py | Consistent candidate benchmark rows and protocol-specific reports |
 | src/threshold_optimization.py | Validation-only threshold search with F1, precision/recall constraints and weighted error cost |
 | src/model_drift.py | Training-reference batch drift analysis (PSI, missingness and prediction shifts) |
 | src/experiment_tracking.py | Small MLflow adapter for logging model experiment runs |
 | tests/test_experiment_tracking.py | Unit tests for experiment parameter and metric logging |
 | docs/mlflow_experiment_tracking.md | MLflow setup, tracked metadata and UI usage |
 | docs/model_explainability.md | Feature importance methods, outputs and interpretation limits |
+| docs/model_benchmarking.md | Candidate benchmark metrics, timing interpretation and report artifacts |
 | docs/threshold_optimization.md | Threshold strategies, relative error costs and configuration |
 | tests/test_model_drift.py | Unit tests for the model-data monitoring module |
+| tests/test_model_benchmarking.py | Unit tests for benchmark rows and report validation |
 | docs/model_drift_monitoring.md | Drift monitoring usage and PSI interpretation guide |
 | src/monitoring_ui.py | Monitoring tab and live charts |
 | src/node_monitor_agent.py | Standalone worker host metrics endpoint |

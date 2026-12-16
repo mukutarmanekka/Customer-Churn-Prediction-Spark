@@ -46,14 +46,18 @@ $env:SPARK_DRIVER_HOST = "YOUR_MASTER_LAN_IP"
 docker compose exec -T spark-master bash -lc "cd /opt/project && HDFS_MASTER_HOST=$env:SPARK_DRIVER_HOST SPARK_DRIVER_HOST=$env:SPARK_DRIVER_HOST OUTPUT_DIR=/opt/project/artifacts /opt/spark/bin/spark-submit --master spark://spark-master:7077 --deploy-mode client --driver-memory 512m --executor-memory 512m --conf spark.driver.host=$env:SPARK_DRIVER_HOST --conf spark.driver.bindAddress=0.0.0.0 --conf spark.driver.port=44575 --conf spark.driver.blockManager.port=44576 --conf spark.executor.memoryOverhead=128m --conf spark.driver.memoryOverhead=128m /opt/project/src/temporal_validation.py"
 ```
 
-The run trains the same three Spark MLlib candidates with class weights, chooses the model by future-cohort validation PR-AUC, selects the decision threshold using validation F1, and reports final metrics on the disjoint future-cohort test partition. It also records the run in MLflow.
+The run trains the same three Spark MLlib candidates with class weights, chooses the model by future-cohort validation PR-AUC, applies the configured decision-threshold strategy to validation predictions, and reports final metrics on the disjoint future-cohort test partition. It also records candidate fit/scoring times and validation metrics in MLflow.
 
-Output: `artifacts/temporal_validation_metrics.json`.
+Outputs:
+- `artifacts/temporal_validation_metrics.json`
+- `artifacts/benchmark_temporal.json` — candidate validation metrics, threshold-based precision/recall/F1 and run timings.
 
 ## Important interpretation
 
 The March cohort is deterministically divided by subscriber hash into separate 50% validation and 50% test subsets. Both subsets are from the later March cohort; this keeps threshold selection separate from final evaluation while preserving the chronological boundary between February training and March evaluation.
 
 This is a two-cohort out-of-time benchmark, not rolling-window cross-validation. It is more representative of future performance than randomly splitting the February cohort, but a longer sequence of labelled monthly cohorts would be needed for repeated rolling-origin backtesting.
+
+The temporal candidate benchmark includes model fit time and validation scoring time. These timings are run-specific and depend on the available Spark cluster resources. See [model_benchmarking.md](model_benchmarking.md) for interpretation and comparison guidance.
 
 The historical benchmark metrics already published in the README are retained as historical results. They must not be presented as results from this temporal evaluation. The new metrics are only valid after running this workflow against the official data files.
