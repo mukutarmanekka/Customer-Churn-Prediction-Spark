@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from pyspark.sql import SparkSession, functions as F
+from pyspark.sql.types import DoubleType
 from pyspark.ml import Pipeline
 from pyspark.ml.feature import VectorAssembler, StandardScaler
 from pyspark.ml.classification import LogisticRegression, RandomForestClassifier, GBTClassifier
@@ -16,6 +17,7 @@ from src.feature_engineering import build_cohort_features
 from src.model_explainability import extract_feature_importance
 from src.threshold_optimization import select_threshold
 from src.model_benchmarking import build_candidate_benchmark, build_benchmark_report
+from src.probability_calibration import select_calibrator, apply_calibrator, evaluate_calibration
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -198,16 +200,48 @@ def main():
     )
     winner = benchmark_report["selected_model_by_validation_pr_auc"]
     model = fitted[winner]
-    threshold_selection = threshold_selections[winner]
-    if threshold_selection is None:
-        raise ValueError(
-            f"Selected model {winner} cannot satisfy the configured {threshold_strategy} threshold constraint."
-        )
+    calibration_fit = validation.filter(F.pmod(F.xxhash64("msno"), F.lit(2)) == 0)
+    calibration_selection = validation.filter(F.pmod(F.xxhash64("msno"), F.lit(2)) == 1)
+    calibration_fit_scores = (model.transform(calibration_fit)
+                              .withColumn("raw_churn_probability", vector_to_array("probability")[1]))
+    calibration_selection_scores = (model.transform(calibration_selection)
+                                    .withColumn("raw_churn_probability", vector_to_array("probability")[1]))
+    fit_rows = calibration_fit_scores.select("label", "raw_churn_probability").collect()
+    selection_rows = calibration_selection_scores.select("label", "raw_churn_probability").collect()
+    calibration_selection_report = select_calibrator(
+        [int(row.label) for row in fit_rows],
+        [float(row.raw_churn_probability) for row in fit_rows],
+        [int(row.label) for row in selection_rows],
+        [float(row.raw_churn_probability) for row in selection_rows],
+    )
+    calibrator = calibration_selection_report["calibrator"]
+    calibration_udf = F.udf(
+        lambda value: float(apply_calibrator(calibrator, float(value))),
+        DoubleType(),
+    )
+    calibration_selection_scores = calibration_selection_scores.withColumn(
+        "churn_probability", calibration_udf(F.col("raw_churn_probability"))
+    )
+    calibrated_selection_rows = calibration_selection_scores.select("label", "churn_probability").collect()
+    threshold_selection = select_threshold(
+        [int(row.label) for row in calibrated_selection_rows],
+        [float(row.churn_probability) for row in calibrated_selection_rows],
+        strategy=threshold_strategy,
+        min_precision=min_precision,
+        min_recall=min_recall,
+        false_positive_cost=false_positive_cost,
+        false_negative_cost=false_negative_cost,
+    )
     best = threshold_selection["metrics"]
+    validation_calibration = evaluate_calibration(
+        [int(row.label) for row in calibrated_selection_rows],
+        [float(row.churn_probability) for row in calibrated_selection_rows],
+    )
     feature_importance = extract_feature_importance(model, FEATURES)
 
     test_scores = (model.transform(test)
-                   .withColumn("churn_probability", vector_to_array("probability")[1]))
+                   .withColumn("raw_churn_probability", vector_to_array("probability")[1])
+                   .withColumn("churn_probability", calibration_udf(F.col("raw_churn_probability"))))
     predictions = test_scores.withColumn(
         "predicted_churn", (F.col("churn_probability") >= best["threshold"]).cast("int")
     )
@@ -218,7 +252,31 @@ def main():
     precision = tp / (tp + fp) if tp + fp else 0
     recall = tp / (tp + fn) if tp + fn else 0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0
+    test_calibration_rows = test_scores.select(
+        "label", "raw_churn_probability", "churn_probability"
+    ).collect()
+    test_labels = [int(row.label) for row in test_calibration_rows]
+    test_raw_probabilities = [float(row.raw_churn_probability) for row in test_calibration_rows]
+    test_calibrated_probabilities = [float(row.churn_probability) for row in test_calibration_rows]
+    test_raw_calibration = evaluate_calibration(test_labels, test_raw_probabilities)
+    test_calibrated_calibration = evaluate_calibration(test_labels, test_calibrated_probabilities)
+    calibration_report = {
+        "selected_method": calibration_selection_report["selected_method"],
+        "selection_metric": calibration_selection_report["selection_metric"],
+        "calibration_fit_rows": calibration_selection_report["fit_rows"],
+        "calibration_selection_rows": calibration_selection_report["selection_rows"],
+        "candidate_comparison": calibration_selection_report["candidates"],
+        "calibrator_parameters": {
+            key: value for key, value in calibrator.items() if key != "method"
+        },
+        "validation_selection": validation_calibration,
+        "test_uncalibrated": test_raw_calibration,
+        "test_calibrated": test_calibrated_calibration,
+        "test_brier_improvement": test_raw_calibration["brier_score"] - test_calibrated_calibration["brier_score"],
+    }
     test_metrics = {
+        "test_brier_score": test_calibrated_calibration["brier_score"],
+        "test_expected_calibration_error": test_calibrated_calibration["expected_calibration_error"],
         "test_pr_auc": pr.evaluate(test_scores),
         "test_roc_auc": roc.evaluate(test_scores),
         "test_precision": precision,
@@ -247,6 +305,7 @@ def main():
         "validation_threshold_constraints": threshold_selection["constraints"],
         "validation_threshold_metrics": best,
         "threshold_curve": threshold_selection["threshold_curve"],
+        "probability_calibration": calibration_report,
         **test_metrics,
         "test_confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
         "features": FEATURES,
@@ -268,6 +327,8 @@ def main():
     metrics_path = OUT / "temporal_validation_metrics.json"
     feature_importance_path = OUT / "temporal_feature_importance.json"
     benchmark_path = OUT / "benchmark_temporal.json"
+    calibration_path = OUT / "calibration_temporal.json"
+    calibration_path.write_text(json.dumps(calibration_report, indent=2), encoding="utf-8")
     benchmark_path.write_text(json.dumps(benchmark_report, indent=2), encoding="utf-8")
     feature_importance_path.write_text(json.dumps(feature_importance, indent=2), encoding="utf-8")
     with mlflow.start_run(run_name=f"temporal-selected-{winner}") as run:
@@ -277,6 +338,7 @@ def main():
             "selected_model": winner,
             "decision_threshold": best["threshold"],
             "decision_threshold_strategy": threshold_strategy,
+            "probability_calibration_method": calibration_selection_report["selected_method"],
             "false_positive_cost": false_positive_cost,
             "false_negative_cost": false_negative_cost,
             "min_precision_target": min_precision if threshold_strategy == "min_precision" else "not_used",
@@ -296,6 +358,7 @@ def main():
         mlflow.log_artifact(str(metrics_path))
         mlflow.log_artifact(str(feature_importance_path))
         mlflow.log_artifact(str(benchmark_path))
+        mlflow.log_artifact(str(calibration_path))
         mlflow.log_artifact(str(ROOT / "src" / "feature_contract.py"))
     print(json.dumps(metrics, indent=2))
     spark.stop()

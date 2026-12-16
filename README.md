@@ -232,6 +232,7 @@ The Results tab contains:
 - Test ROC-AUC, precision, recall and F1.
 - Validation model-comparison chart and table, including candidate fit/scoring times and threshold-based metrics.
 - Structured benchmark report for within-cohort evaluation, with an optional side-by-side view when the temporal report is available.
+- Probability calibration comparison (identity, Platt and isotonic), Brier score, expected calibration error and test reliability diagram.
 - Held-out confusion matrix.
 - Subscriber risk-segment distribution.
 - Churn-probability histogram.
@@ -291,6 +292,7 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | src/temporal_validation.py | February-to-March out-of-time validation and MLflow tracking |
 | src/model_explainability.py | Model-native feature importance for Spark MLlib classifiers |
 | src/model_benchmarking.py | Consistent candidate benchmark rows and protocol-specific reports |
+| src/probability_calibration.py | Platt/isotonic probability calibration, Brier score and reliability metrics |
 | src/threshold_optimization.py | Validation-only threshold search with F1, precision/recall constraints and weighted error cost |
 | src/model_drift.py | Training-reference batch drift analysis (PSI, missingness and prediction shifts) |
 | src/experiment_tracking.py | Small MLflow adapter for logging model experiment runs |
@@ -298,9 +300,11 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 | docs/mlflow_experiment_tracking.md | MLflow setup, tracked metadata and UI usage |
 | docs/model_explainability.md | Feature importance methods, outputs and interpretation limits |
 | docs/model_benchmarking.md | Candidate benchmark metrics, timing interpretation and report artifacts |
+| docs/probability_calibration.md | Calibration methodology, test metrics and applying the saved calibration mapping |
 | docs/threshold_optimization.md | Threshold strategies, relative error costs and configuration |
 | tests/test_model_drift.py | Unit tests for the model-data monitoring module |
 | tests/test_model_benchmarking.py | Unit tests for benchmark rows and report validation |
+| tests/test_probability_calibration.py | Unit tests for calibration mappings, Brier score and reliability bins |
 | docs/model_drift_monitoring.md | Drift monitoring usage and PSI interpretation guide |
 | src/monitoring_ui.py | Monitoring tab and live charts |
 | src/node_monitor_agent.py | Standalone worker host metrics endpoint |
@@ -327,7 +331,7 @@ Restrict inbound TCP 9108 to the master LAN IP. Do not expose the telemetry endp
 
 ## 14. Further development
 
-Potential extensions include listening-activity feature aggregation, repeated rolling-origin backtesting across additional labelled cohorts, probability calibration, durable telemetry storage, automated worker service management and scheduled model retraining.
+Potential extensions include listening-activity feature aggregation, repeated rolling-origin backtesting across additional labelled cohorts, durable telemetry storage, automated worker service management and scheduled model retraining.
 
 ---
 
